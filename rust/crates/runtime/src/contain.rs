@@ -1286,6 +1286,14 @@ fn become_command(image: &ExecImage) -> ! {
         // signal mask. Init keeps SIG_IGN, so its control-socket write still
         // fails with EPIPE instead of killing it. `sigaction` is
         // async-signal-safe.
+        //
+        // Two limits. The default sandbox execs `unshare --pid --fork sh`,
+        // which makes that shell pid 1 of a new pid namespace, and the kernel
+        // drops a default-action signal sent to a namespace init. There only
+        // the shell's children die of SIGPIPE, and a loop in the top-level
+        // shell still runs to the deadline. Also, std skips its reset in a
+        // binary built with nightly `-Zon-broken-pipe`. A library cannot read
+        // that flag, so in such a binary timed and untimed children differ.
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = libc::SIG_DFL;
         if libc::sigaction(libc::SIGPIPE, &raw const action, std::ptr::null_mut()) != 0 {
