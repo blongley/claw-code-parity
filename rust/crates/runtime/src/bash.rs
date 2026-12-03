@@ -979,8 +979,8 @@ os._exit(0)
     }
 
     /// Known gap. `unshare --pid --fork` makes the default sandbox's shell pid
-    /// 1 of a new pid namespace, and the kernel drops a default-action signal
-    /// sent to a namespace init. The shell starts with SIGPIPE at its default,
+    /// 1 of a new pid namespace, and the kernel drops every signal a namespace
+    /// init has no handler for. The shell starts with SIGPIPE at its default,
     /// but SIGPIPE cannot kill it, so the loop runs until the deadline.
     #[cfg(target_os = "linux")]
     #[test]
