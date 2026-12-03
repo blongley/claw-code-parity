@@ -890,6 +890,80 @@ os._exit(0)
         );
     }
 
+    /// `yes` writes until `head` exits. With SIGPIPE at its default it then
+    /// dies with status 141 (128 + SIGPIPE) and prints nothing.
+    #[cfg(target_os = "linux")]
+    const PIPELINE_PRODUCER: &str = "{ yes; echo \"yes_rc=$?\" >&2; } | head -n1";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_pipeline_producer_dies_on_sigpipe() {
+        let _guard = crate::test_env_lock();
+        let untimed = execute_bash(unsandboxed(PIPELINE_PRODUCER, None, false))
+            .expect("untimed pipeline should run");
+        let timed = execute_bash(unsandboxed(PIPELINE_PRODUCER, Some(10_000), false))
+            .expect("timed pipeline should run");
+
+        assert_eq!(untimed.stderr, "yes_rc=141\n");
+        assert!(!timed.interrupted, "{}", timed.stderr);
+        assert_eq!(timed.stdout, "y\n");
+        assert_eq!(
+            timed.stderr, untimed.stderr,
+            "the producer must die of SIGPIPE, as it does on the untimed path"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_pipeline_producer_dies_on_sigpipe_in_the_default_sandbox() {
+        let _guard = crate::test_env_lock();
+        let output = execute_bash(BashCommandInput {
+            command: PIPELINE_PRODUCER.to_string(),
+            timeout: Some(10_000),
+            description: None,
+            run_in_background: None,
+            dangerously_disable_sandbox: None,
+            namespace_restrictions: None,
+            isolate_network: None,
+            filesystem_mode: None,
+            allowed_mounts: None,
+        })
+        .expect("default sandbox should run the timed pipeline");
+
+        assert!(!output.interrupted, "{}", output.stderr);
+        assert_eq!(output.stdout, "y\n");
+        assert_eq!(
+            output.stderr, "yes_rc=141\n",
+            "the sandbox launcher passed an ignored SIGPIPE on to the shell"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_shell_loop_stops_when_its_reader_exits() {
+        let _guard = crate::test_env_lock();
+        // A shell builtin that hits EPIPE reports the error and the loop goes
+        // on. Only SIGPIPE ends it before the deadline.
+        let output = execute_bash(unsandboxed(
+            "while :; do echo x; done | head -n1",
+            Some(5_000),
+            false,
+        ))
+        .expect("timed loop should run");
+
+        assert!(
+            !output.interrupted,
+            "the loop ran until the deadline and wrote {} bytes of stderr",
+            output.stderr.len()
+        );
+        assert_eq!(output.stdout, "x\n");
+        assert!(
+            output.stderr.is_empty(),
+            "the loop reported write errors instead of dying of SIGPIPE: {} bytes",
+            output.stderr.len()
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn init_holds_no_fds_above_stdio() {

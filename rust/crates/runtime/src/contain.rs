@@ -1278,6 +1278,19 @@ fn become_command(image: &ExecImage) -> ! {
         if !dup_onto(FD_STDOUT, FD_STDOUT) || !dup_onto(FD_STDERR, FD_STDERR) {
             raw_exit(127);
         }
+        // std's runtime ignores SIGPIPE, and an ignored signal stays ignored
+        // across `execve`. `std::process::Command` restores SIG_DFL in its
+        // child, so the untimed path is unaffected. Without the same reset,
+        // `yes | head` prints "Broken pipe" and a shell loop writing to a
+        // closed pipe runs until the deadline. Like std, keep the inherited
+        // signal mask. Init keeps SIG_IGN, so its control-socket write still
+        // fails with EPIPE instead of killing it. `sigaction` is
+        // async-signal-safe.
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = libc::SIG_DFL;
+        if libc::sigaction(libc::SIGPIPE, &raw const action, std::ptr::null_mut()) != 0 {
+            raw_exit(127);
+        }
         libc::execve(
             image.program.as_ptr(),
             image.argv_ptrs.as_ptr().cast(),
@@ -1993,5 +2006,103 @@ mod tests {
             )
         };
         rc == 0
+    }
+
+    #[test]
+    fn command_starts_with_the_signal_state_of_a_std_child() {
+        let _guard = crate::test_env_lock();
+        let pipe_bit = signal_bit(libc::SIGPIPE);
+        let usr1_bit = signal_bit(libc::SIGUSR1);
+        // std's runtime ignores SIGPIPE in this test binary. Blocking SIGUSR1
+        // in this thread gives the mask comparison something to compare: a
+        // std child inherits the caller's mask, so the command must too.
+        let _blocked = BlockedSignal::new(libc::SIGUSR1);
+        let own = std::fs::read_to_string("/proc/thread-self/status").expect("own status");
+        assert_ne!(
+            status_mask(&own, "SigIgn") & pipe_bit,
+            0,
+            "SIGPIPE not ignored"
+        );
+        assert_ne!(
+            status_mask(&own, "SigBlk") & usr1_bit,
+            0,
+            "SIGUSR1 not blocked"
+        );
+
+        let mut probe = std::process::Command::new("cat");
+        probe.arg("/proc/self/status");
+        let (outcome, captured) =
+            super::run_timed(&probe, std::time::Duration::from_secs(10)).expect("contained probe");
+        assert_eq!(
+            outcome,
+            super::Containment::Finished(0),
+            "{}",
+            String::from_utf8_lossy(&captured.stderr)
+        );
+        let contained = String::from_utf8(captured.stdout).expect("contained status");
+        let spawned = probe.output().expect("std probe");
+        let spawned = String::from_utf8(spawned.stdout).expect("std status");
+
+        assert_eq!(
+            signal_state(&contained),
+            signal_state(&spawned),
+            "the command must start the way a std::process::Command child does"
+        );
+        assert_eq!(
+            status_mask(&contained, "SigIgn") & pipe_bit,
+            0,
+            "the command ignores SIGPIPE"
+        );
+    }
+
+    fn signal_bit(signal: i32) -> u64 {
+        1 << (signal - 1)
+    }
+
+    fn signal_state(status: &str) -> String {
+        format!(
+            "SigIgn={:#x} SigBlk={:#x}",
+            status_mask(status, "SigIgn"),
+            status_mask(status, "SigBlk")
+        )
+    }
+
+    /// Parse one hex signal set, such as `SigIgn`, from `/proc/<pid>/status`.
+    fn status_mask(status: &str, field: &str) -> u64 {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+            .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+            .unwrap_or_else(|| panic!("no {field} in {status}"))
+    }
+
+    /// Blocks one signal in the calling thread until dropped.
+    struct BlockedSignal(libc::sigset_t);
+
+    impl BlockedSignal {
+        fn new(signal: i32) -> Self {
+            // Safety: `sigemptyset` initializes `add` before it is used, and
+            // `previous` receives this thread's current mask.
+            unsafe {
+                let mut add: libc::sigset_t = std::mem::zeroed();
+                let mut previous: libc::sigset_t = std::mem::zeroed();
+                assert_eq!(libc::sigemptyset(&raw mut add), 0);
+                assert_eq!(libc::sigaddset(&raw mut add, signal), 0);
+                assert_eq!(
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &raw const add, &raw mut previous),
+                    0
+                );
+                Self(previous)
+            }
+        }
+    }
+
+    impl Drop for BlockedSignal {
+        fn drop(&mut self) {
+            // Safety: restores the mask that `new` saved for this thread.
+            unsafe {
+                libc::pthread_sigmask(libc::SIG_SETMASK, &raw const self.0, std::ptr::null_mut());
+            }
+        }
     }
 }
