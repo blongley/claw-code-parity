@@ -890,6 +890,229 @@ os._exit(0)
         );
     }
 
+    /// `yes` writes until `head` exits. With SIGPIPE at its default it then
+    /// dies with status 141 (128 + SIGPIPE) and prints nothing.
+    #[cfg(target_os = "linux")]
+    const PIPELINE_PRODUCER: &str = "{ yes; echo \"yes_rc=$?\" >&2; } | head -n1";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_pipeline_producer_dies_on_sigpipe() {
+        let _guard = crate::test_env_lock();
+        let untimed = execute_bash(unsandboxed(PIPELINE_PRODUCER, None, false))
+            .expect("untimed pipeline should run");
+        let timed = execute_bash(unsandboxed(PIPELINE_PRODUCER, Some(10_000), false))
+            .expect("timed pipeline should run");
+
+        assert_eq!(untimed.stderr, "yes_rc=141\n");
+        assert!(!timed.interrupted, "{}", timed.stderr);
+        assert_eq!(timed.stdout, "y\n");
+        assert_eq!(
+            timed.stderr, untimed.stderr,
+            "the producer must die of SIGPIPE, as it does on the untimed path"
+        );
+        // Both shells exit with head's status, so the codes match too. A
+        // shell that is itself killed by a signal still reports differently:
+        // untimed gives no code, timed gives init's 128 + signal.
+        assert_eq!(
+            timed.return_code_interpretation, untimed.return_code_interpretation,
+            "timed and untimed runs reported different return codes"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_pipeline_producer_dies_on_sigpipe_in_the_default_sandbox() {
+        let _guard = crate::test_env_lock();
+        let _config = EmptyConfigHome::new();
+        let output = execute_bash(default_sandbox(PIPELINE_PRODUCER, Some(10_000)))
+            .expect("default sandbox should run the timed pipeline");
+
+        assert_ran_through_launcher(&output);
+        assert!(!output.interrupted, "{}", output.stderr);
+        assert_eq!(output.stdout, "y\n");
+        assert_eq!(
+            output.stderr, "yes_rc=141\n",
+            "the sandbox launcher passed an ignored SIGPIPE on to the shell"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_shell_loop_stops_when_its_reader_exits() {
+        let _guard = crate::test_env_lock();
+        // A shell builtin that hits EPIPE reports the error and the loop goes
+        // on. Only SIGPIPE ends it before the deadline.
+        let output = execute_bash(unsandboxed(
+            "while :; do echo x; done | head -n1",
+            Some(5_000),
+            false,
+        ))
+        .expect("timed loop should run");
+
+        assert!(
+            !output.interrupted,
+            "the loop ran until the deadline and wrote {} bytes of stderr",
+            output.stderr.len()
+        );
+        assert_eq!(output.stdout, "x\n");
+        assert!(
+            output.stderr.is_empty(),
+            "the loop reported write errors instead of dying of SIGPIPE: {} bytes",
+            output.stderr.len()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_top_level_loop_stops_when_its_reader_exits() {
+        let _guard = crate::test_env_lock();
+        let dir = ScratchDir::new("fifo");
+        let output = execute_bash(unsandboxed(
+            &top_level_fifo_loop(&dir.0.join("reader")),
+            Some(5_000),
+            false,
+        ))
+        .expect("timed loop should run");
+
+        assert_loop_died_of_sigpipe(&output);
+    }
+
+    /// Known gap. `unshare --pid --fork` makes the default sandbox's shell pid
+    /// 1 of a new pid namespace, and the kernel drops every signal a namespace
+    /// init has no handler for. The shell starts with SIGPIPE at its default,
+    /// but SIGPIPE cannot kill it, so the loop runs until the deadline.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "known gap: the default sandbox's shell is pid 1 of its pid namespace and survives SIGPIPE"]
+    fn timed_top_level_loop_stops_when_its_reader_exits_in_the_default_sandbox() {
+        let _guard = crate::test_env_lock();
+        let _config = EmptyConfigHome::new();
+        let dir = ScratchDir::new("fifo");
+        let output = execute_bash(default_sandbox(
+            &top_level_fifo_loop(&dir.0.join("reader")),
+            Some(2_000),
+        ))
+        .expect("default sandbox should run the loop");
+
+        assert_ran_through_launcher(&output);
+        assert_loop_died_of_sigpipe(&output);
+    }
+
+    /// The top-level shell writes into a FIFO whose only reader exits after
+    /// one line. Nothing is forked for the loop, so the shell itself must die
+    /// of SIGPIPE. Exit 97 means `mkfifo` failed.
+    #[cfg(target_os = "linux")]
+    fn top_level_fifo_loop(fifo: &std::path::Path) -> String {
+        let fifo = fifo.to_str().expect("fifo path should be UTF-8");
+        assert!(!fifo.contains('\''), "fifo path needs quoting: {fifo}");
+        format!(
+            "f='{fifo}'; mkfifo \"$f\" || exit 97; head -n1 \"$f\" & while :; do echo x; done > \"$f\""
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_loop_died_of_sigpipe(output: &super::BashCommandOutput) {
+        assert!(
+            !output.interrupted,
+            "the loop ran until the deadline and wrote {} bytes of stderr",
+            output.stderr.len()
+        );
+        assert_eq!(
+            output.stdout,
+            "x\n",
+            "rc {:?}, stderr starts {:?}",
+            output.return_code_interpretation,
+            output.stderr.chars().take(200).collect::<String>()
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "the shell reported write errors instead of dying of SIGPIPE: {} bytes",
+            output.stderr.len()
+        );
+    }
+
+    /// Leaves every sandbox field to config and the defaults.
+    #[cfg(target_os = "linux")]
+    fn default_sandbox(command: &str, timeout: Option<u64>) -> BashCommandInput {
+        BashCommandInput {
+            command: command.to_string(),
+            timeout,
+            description: None,
+            run_in_background: None,
+            dangerously_disable_sandbox: None,
+            namespace_restrictions: None,
+            isolate_network: None,
+            filesystem_mode: None,
+            allowed_mounts: None,
+        }
+    }
+
+    /// Without the `unshare` launcher a default request runs the plain shell,
+    /// which the sandbox-off tests already cover.
+    #[cfg(target_os = "linux")]
+    fn assert_ran_through_launcher(output: &super::BashCommandOutput) {
+        let status = output.sandbox_status.as_ref().expect("sandbox status");
+        assert!(
+            status.namespace_active,
+            "the default request did not go through the unshare launcher (enabled {}, fallback {:?}), so this test would only repeat the sandbox-off case",
+            status.enabled,
+            status.fallback_reason
+        );
+    }
+
+    /// Points `CLAW_CONFIG_HOME` at an empty directory until dropped, so the
+    /// developer's own settings cannot turn the default sandbox off. Create
+    /// it after taking `test_env_lock`, so it is dropped first.
+    #[cfg(target_os = "linux")]
+    struct EmptyConfigHome {
+        previous: Option<std::ffi::OsString>,
+        _dir: ScratchDir,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl EmptyConfigHome {
+        fn new() -> Self {
+            let dir = ScratchDir::new("config-home");
+            let previous = std::env::var_os("CLAW_CONFIG_HOME");
+            std::env::set_var("CLAW_CONFIG_HOME", dir.0.join(".claw"));
+            Self {
+                previous,
+                _dir: dir,
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for EmptyConfigHome {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("CLAW_CONFIG_HOME", value),
+                None => std::env::remove_var("CLAW_CONFIG_HOME"),
+            }
+        }
+    }
+
+    /// A fresh directory under the temp dir, removed when dropped.
+    #[cfg(target_os = "linux")]
+    struct ScratchDir(std::path::PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(unique_token(label));
+            std::fs::create_dir_all(&path).expect("scratch dir should be created");
+            Self(path)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn init_holds_no_fds_above_stdio() {
