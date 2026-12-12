@@ -5179,15 +5179,15 @@ mod tests {
         format_permissions_report, format_permissions_switch_report, format_pr_report,
         format_resume_report, format_status_report, format_tool_call_start, format_tool_result,
         format_ultraplan_report, format_unknown_slash_command,
-        format_unknown_slash_command_message, normalize_permission_mode, parse_args,
-        parse_git_status_branch, parse_git_status_metadata_for, parse_git_workspace_summary,
-        permission_policy, print_help_to, push_output_block, render_config_report,
-        render_diff_report, render_memory_report, render_repl_help, render_resume_usage,
-        resolve_model_alias, resolve_session_reference, response_to_events,
-        resume_supported_slash_commands, run_resume_command,
-        slash_command_completion_candidates_with_sessions, status_context, validate_no_args,
-        CliAction, CliOutputFormat, GitWorkspaceSummary, InternalPromptProgressEvent,
-        InternalPromptProgressState, LiveCli, SlashCommand, StatusUsage, DEFAULT_MODEL,
+        format_unknown_slash_command_message, normalize_permission_mode, parse_git_status_branch,
+        parse_git_status_metadata_for, parse_git_workspace_summary, permission_policy,
+        print_help_to, push_output_block, render_config_report, render_diff_report,
+        render_memory_report, render_repl_help, render_resume_usage, resolve_model_alias,
+        resolve_session_reference, response_to_events, resume_supported_slash_commands,
+        run_resume_command, slash_command_completion_candidates_with_sessions, status_context,
+        validate_no_args, CliAction, CliOutputFormat, GitWorkspaceSummary,
+        InternalPromptProgressEvent, InternalPromptProgressState, LiveCli, SlashCommand,
+        StatusUsage, DEFAULT_MODEL,
     };
     use api::{MessageResponse, OutputContentBlock, Usage};
     use plugins::{
@@ -5255,6 +5255,13 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // Parsing reads the permission mode and plugin registry from the
+    // current project. Serialize those reads with the fixture changes.
+    fn parse_args(args: &[String]) -> Result<CliAction, String> {
+        let _guard = env_lock();
+        super::parse_args(args)
     }
 
     fn with_current_dir<T>(cwd: &Path, f: impl FnOnce() -> T) -> T {
@@ -6917,9 +6924,13 @@ UU conflicted.rs",
 
     #[test]
     fn build_runtime_plugin_state_merges_plugin_hooks_into_runtime_features() {
-        let config_home = temp_dir();
-        let workspace = temp_dir();
-        let source_root = temp_dir();
+        let _guard = env_lock();
+        // ConfigLoader also reads the parent of the config directory.
+        let root = temp_workspace("plugin-hooks");
+        fs::create_dir(&root).expect("private plugin fixture");
+        let config_home = root.join("config");
+        let workspace = root.join("workspace");
+        let source_root = root.join("source");
         fs::create_dir_all(&config_home).expect("config home");
         fs::create_dir_all(&workspace).expect("workspace");
         fs::create_dir_all(&source_root).expect("source root");
@@ -6940,20 +6951,21 @@ UU conflicted.rs",
             "expected installed plugin hook path, got {pre_hooks:?}"
         );
 
-        let _ = fs::remove_dir_all(config_home);
-        let _ = fs::remove_dir_all(workspace);
-        let _ = fs::remove_dir_all(source_root);
+        fs::remove_dir_all(root).expect("clean up plugin fixture");
     }
 
     #[test]
     fn build_runtime_runs_plugin_lifecycle_init_and_shutdown() {
         let _guard = env_lock();
-        let config_home = temp_dir();
+        // ConfigLoader also reads the parent of the config directory.
+        let root = temp_workspace("plugin-lifecycle");
+        fs::create_dir(&root).expect("private plugin fixture");
+        let config_home = root.join("config");
         // Inject a dummy API key so runtime construction succeeds without real credentials.
         // This test only exercises plugin lifecycle (init/shutdown), never calls the API.
         std::env::set_var("ANTHROPIC_API_KEY", "test-dummy-key-for-plugin-lifecycle");
-        let workspace = temp_dir();
-        let source_root = temp_dir();
+        let workspace = root.join("workspace");
+        let source_root = root.join("source");
         fs::create_dir_all(&config_home).expect("config home");
         fs::create_dir_all(&workspace).expect("workspace");
         fs::create_dir_all(&source_root).expect("source root");
@@ -6997,9 +7009,7 @@ UU conflicted.rs",
             "init\nshutdown\n"
         );
 
-        let _ = fs::remove_dir_all(config_home);
-        let _ = fs::remove_dir_all(workspace);
-        let _ = fs::remove_dir_all(source_root);
+        fs::remove_dir_all(root).expect("clean up plugin fixture");
         std::env::remove_var("ANTHROPIC_API_KEY");
     }
 }
