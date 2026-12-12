@@ -4956,6 +4956,20 @@ mod tests {
     }
 
     #[test]
+    fn write_file_preserves_non_utf8_files() {
+        let path = temp_path("non-utf8.bin");
+        let original = b"\xff\xfeA\0";
+        fs::write(&path, original).expect("seed non-UTF-8 file");
+
+        let result = execute_tool("write_file", &json!({ "path": path, "content": "new" }));
+        let contents = fs::read(&path).expect("read file after attempted write");
+        fs::remove_file(path).expect("remove test file");
+
+        assert_eq!(contents, original);
+        result.expect_err("write_file should reject non-UTF-8 files");
+    }
+
+    #[test]
     fn file_tools_cover_read_write_and_edit_behaviors() {
         let _guard = env_lock()
             .lock()

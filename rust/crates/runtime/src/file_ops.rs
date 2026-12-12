@@ -157,7 +157,11 @@ pub fn read_file(
 
 pub fn write_file(path: &str, content: &str) -> io::Result<WriteFileOutput> {
     let absolute_path = normalize_path_allow_missing(path)?;
-    let original_file = fs::read_to_string(&absolute_path).ok();
+    let original_file = match fs::read_to_string(&absolute_path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
     if let Some(parent) = absolute_path.parent() {
         fs::create_dir_all(parent)?;
     }
