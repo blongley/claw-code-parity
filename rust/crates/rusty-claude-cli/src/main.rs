@@ -2634,8 +2634,7 @@ fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, Box<dyn std::er
             .modified()
             .ok()
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_millis())
-            .unwrap_or_default();
+            .map_or(0, |duration| duration.as_millis());
         let (id, message_count, parent_session_id, branch_name) =
             match Session::load_from_path(&path) {
                 Ok(session) => {
@@ -4281,7 +4280,7 @@ fn final_assistant_text(summary: &runtime::TurnSummary) -> String {
     summary
         .assistant_messages
         .last()
-        .map(|message| {
+        .map_or_else(String::new, |message| {
             message
                 .blocks
                 .iter()
@@ -4292,7 +4291,6 @@ fn final_assistant_text(summary: &runtime::TurnSummary) -> String {
                 .collect::<Vec<_>>()
                 .join("")
         })
-        .unwrap_or_default()
 }
 
 fn collect_tool_uses(summary: &runtime::TurnSummary) -> Vec<serde_json::Value> {
@@ -4460,8 +4458,7 @@ fn format_tool_call_start(name: &str, input: &str) -> String {
             format!(
                 "\x1b[1;33m📝 Editing {path}\x1b[0m{}",
                 format_patch_preview(old_value, new_value)
-                    .map(|preview| format!("\n{preview}"))
-                    .unwrap_or_default()
+                    .map_or_else(String::new, |preview| format!("\n{preview}"))
             )
         }
         "glob_search" | "Glob" => format_search_start("🔎 Glob", &parsed),
@@ -4714,15 +4711,14 @@ fn format_glob_result(icon: &str, parsed: &serde_json::Value) -> String {
     let filenames = parsed
         .get("filenames")
         .and_then(|value| value.as_array())
-        .map(|files| {
+        .map_or_else(String::new, |files| {
             files
                 .iter()
                 .filter_map(|value| value.as_str())
                 .take(8)
                 .collect::<Vec<_>>()
                 .join("\n")
-        })
-        .unwrap_or_default();
+        });
     if filenames.is_empty() {
         format!("{icon} \x1b[38;5;245mglob_search\x1b[0m matched {num_files} files")
     } else {
@@ -4746,15 +4742,14 @@ fn format_grep_result(icon: &str, parsed: &serde_json::Value) -> String {
     let filenames = parsed
         .get("filenames")
         .and_then(|value| value.as_array())
-        .map(|files| {
+        .map_or_else(String::new, |files| {
             files
                 .iter()
                 .filter_map(|value| value.as_str())
                 .take(8)
                 .collect::<Vec<_>>()
                 .join("\n")
-        })
-        .unwrap_or_default();
+        });
     let summary = format!(
         "{icon} \x1b[38;5;245mgrep_search\x1b[0m {num_matches} matches across {num_files} files"
     );
@@ -5184,15 +5179,15 @@ mod tests {
         format_permissions_report, format_permissions_switch_report, format_pr_report,
         format_resume_report, format_status_report, format_tool_call_start, format_tool_result,
         format_ultraplan_report, format_unknown_slash_command,
-        format_unknown_slash_command_message, normalize_permission_mode, parse_args,
-        parse_git_status_branch, parse_git_status_metadata_for, parse_git_workspace_summary,
-        permission_policy, print_help_to, push_output_block, render_config_report,
-        render_diff_report, render_memory_report, render_repl_help, render_resume_usage,
-        resolve_model_alias, resolve_session_reference, response_to_events,
-        resume_supported_slash_commands, run_resume_command,
-        slash_command_completion_candidates_with_sessions, status_context, validate_no_args,
-        CliAction, CliOutputFormat, GitWorkspaceSummary, InternalPromptProgressEvent,
-        InternalPromptProgressState, LiveCli, SlashCommand, StatusUsage, DEFAULT_MODEL,
+        format_unknown_slash_command_message, normalize_permission_mode, parse_git_status_branch,
+        parse_git_status_metadata_for, parse_git_workspace_summary, permission_policy,
+        print_help_to, push_output_block, render_config_report, render_diff_report,
+        render_memory_report, render_repl_help, render_resume_usage, resolve_model_alias,
+        resolve_session_reference, response_to_events, resume_supported_slash_commands,
+        run_resume_command, slash_command_completion_candidates_with_sessions, status_context,
+        validate_no_args, CliAction, CliOutputFormat, GitWorkspaceSummary,
+        InternalPromptProgressEvent, InternalPromptProgressState, LiveCli, SlashCommand,
+        StatusUsage, DEFAULT_MODEL,
     };
     use api::{MessageResponse, OutputContentBlock, Usage};
     use plugins::{
@@ -5260,6 +5255,13 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // Parsing reads the permission mode and plugin registry from the
+    // current project. Serialize those reads with the fixture changes.
+    fn parse_args(args: &[String]) -> Result<CliAction, String> {
+        let _guard = env_lock();
+        super::parse_args(args)
     }
 
     fn with_current_dir<T>(cwd: &Path, f: impl FnOnce() -> T) -> T {
@@ -6432,7 +6434,7 @@ UU conflicted.rs",
 
     #[test]
     fn managed_sessions_default_to_jsonl_and_resolve_legacy_json() {
-        let _guard = cwd_lock().lock().expect("cwd lock");
+        let _guard = env_lock();
         let workspace = temp_workspace("session-resolution");
         std::fs::create_dir_all(&workspace).expect("workspace should create");
         let previous = std::env::current_dir().expect("cwd");
@@ -6470,7 +6472,7 @@ UU conflicted.rs",
 
     #[test]
     fn latest_session_alias_resolves_most_recent_managed_session() {
-        let _guard = cwd_lock().lock().expect("cwd lock");
+        let _guard = env_lock();
         let workspace = temp_workspace("latest-session-alias");
         std::fs::create_dir_all(&workspace).expect("workspace should create");
         let previous = std::env::current_dir().expect("cwd");
@@ -6517,11 +6519,6 @@ UU conflicted.rs",
         assert!(usage.contains("/session list"));
     }
 
-    fn cwd_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
-
     fn temp_workspace(label: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -6532,7 +6529,7 @@ UU conflicted.rs",
 
     #[test]
     fn init_template_mentions_detected_rust_workspace() {
-        let rendered = crate::init::render_init_claude_md(std::path::Path::new("."));
+        let rendered = crate::init::render_init_claude_md(Path::new(env!("CARGO_MANIFEST_DIR")));
         assert!(rendered.contains("# CLAUDE.md"));
         assert!(rendered.contains("cargo clippy --workspace --all-targets -- -D warnings"));
     }
@@ -6895,9 +6892,13 @@ UU conflicted.rs",
 
     #[test]
     fn build_runtime_plugin_state_merges_plugin_hooks_into_runtime_features() {
-        let config_home = temp_dir();
-        let workspace = temp_dir();
-        let source_root = temp_dir();
+        let _guard = env_lock();
+        // ConfigLoader also reads the parent of the config directory.
+        let root = temp_workspace("plugin-hooks");
+        fs::create_dir(&root).expect("private plugin fixture");
+        let config_home = root.join("config");
+        let workspace = root.join("workspace");
+        let source_root = root.join("source");
         fs::create_dir_all(&config_home).expect("config home");
         fs::create_dir_all(&workspace).expect("workspace");
         fs::create_dir_all(&source_root).expect("source root");
@@ -6918,19 +6919,21 @@ UU conflicted.rs",
             "expected installed plugin hook path, got {pre_hooks:?}"
         );
 
-        let _ = fs::remove_dir_all(config_home);
-        let _ = fs::remove_dir_all(workspace);
-        let _ = fs::remove_dir_all(source_root);
+        fs::remove_dir_all(root).expect("clean up plugin fixture");
     }
 
     #[test]
     fn build_runtime_runs_plugin_lifecycle_init_and_shutdown() {
-        let config_home = temp_dir();
+        let _guard = env_lock();
+        // ConfigLoader also reads the parent of the config directory.
+        let root = temp_workspace("plugin-lifecycle");
+        fs::create_dir(&root).expect("private plugin fixture");
+        let config_home = root.join("config");
         // Inject a dummy API key so runtime construction succeeds without real credentials.
         // This test only exercises plugin lifecycle (init/shutdown), never calls the API.
         std::env::set_var("ANTHROPIC_API_KEY", "test-dummy-key-for-plugin-lifecycle");
-        let workspace = temp_dir();
-        let source_root = temp_dir();
+        let workspace = root.join("workspace");
+        let source_root = root.join("source");
         fs::create_dir_all(&config_home).expect("config home");
         fs::create_dir_all(&workspace).expect("workspace");
         fs::create_dir_all(&source_root).expect("source root");
@@ -6974,9 +6977,7 @@ UU conflicted.rs",
             "init\nshutdown\n"
         );
 
-        let _ = fs::remove_dir_all(config_home);
-        let _ = fs::remove_dir_all(workspace);
-        let _ = fs::remove_dir_all(source_root);
+        fs::remove_dir_all(root).expect("clean up plugin fixture");
         std::env::remove_var("ANTHROPIC_API_KEY");
     }
 }

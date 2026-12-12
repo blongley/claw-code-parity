@@ -286,7 +286,11 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         .clone()
         .unwrap_or_else(|| String::from("files_with_matches"));
     let context = input.context.or(input.context_short).unwrap_or(0);
-
+    let before = input.before.unwrap_or(context);
+    let after = input.after.unwrap_or(context);
+    let limit = input.head_limit.unwrap_or(250);
+    let mut skip_lines = input.offset.unwrap_or(0);
+    let mut content_limit = None;
     let mut filenames = Vec::new();
     let mut content_lines = Vec::new();
     let mut total_matches = 0usize;
@@ -309,62 +313,61 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
             continue;
         }
 
-        let lines: Vec<&str> = file_contents.lines().collect();
-        let mut matched_lines = Vec::new();
-        for (index, line) in lines.iter().enumerate() {
-            if regex.is_match(line) {
-                total_matches += 1;
-                matched_lines.push(index);
-            }
-        }
-
-        if matched_lines.is_empty() {
+        let mut matches = file_contents
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| regex.is_match(line))
+            .peekable();
+        if matches.peek().is_none() {
             continue;
         }
 
-        filenames.push(file_path.to_string_lossy().into_owned());
-        if output_mode == "content" {
-            for index in matched_lines {
-                let start = index.saturating_sub(input.before.unwrap_or(context));
-                let end = (index + input.after.unwrap_or(context) + 1).min(lines.len());
-                for (current, line) in lines.iter().enumerate().take(end).skip(start) {
-                    let prefix = if input.line_numbers.unwrap_or(true) {
-                        format!("{}:{}:", file_path.to_string_lossy(), current + 1)
-                    } else {
-                        format!("{}:", file_path.to_string_lossy())
-                    };
-                    content_lines.push(format!("{prefix}{line}"));
+        let path = file_path.to_string_lossy();
+        filenames.push(path.to_string());
+        if output_mode != "content" || content_limit.is_some() {
+            continue;
+        }
+
+        // Advance a single cursor through the context windows so overlaps are emitted once.
+        let mut lines = file_contents.lines().enumerate().peekable();
+        'matches: for (index, _) in matches {
+            let start = index.saturating_sub(before);
+            let end = index.saturating_add(after);
+            while let Some((current, line)) = lines.next_if(|(number, _)| *number <= end) {
+                if current < start {
+                    continue;
                 }
+                if skip_lines > 0 {
+                    skip_lines -= 1;
+                    continue;
+                }
+                if limit != 0 && content_lines.len() == limit {
+                    content_limit = Some(limit);
+                    break 'matches;
+                }
+                content_lines.push(if input.line_numbers.unwrap_or(true) {
+                    format!("{path}:{}:{line}", current + 1)
+                } else {
+                    format!("{path}:{line}")
+                });
             }
         }
     }
 
-    let (filenames, applied_limit, applied_offset) =
-        apply_limit(filenames, input.head_limit, input.offset);
-    let content_output = if output_mode == "content" {
-        let (lines, limit, offset) = apply_limit(content_lines, input.head_limit, input.offset);
-        return Ok(GrepSearchOutput {
-            mode: Some(output_mode),
-            num_files: filenames.len(),
-            filenames,
-            num_lines: Some(lines.len()),
-            content: Some(lines.join("\n")),
-            num_matches: None,
-            applied_limit: limit,
-            applied_offset: offset,
-        });
-    } else {
-        None
-    };
-
+    let (filenames, file_limit, applied_offset) = apply_limit(filenames, limit, input.offset);
+    let show_content = output_mode == "content";
     Ok(GrepSearchOutput {
-        mode: Some(output_mode.clone()),
         num_files: filenames.len(),
         filenames,
-        content: content_output,
-        num_lines: None,
+        content: show_content.then(|| content_lines.join("\n")),
+        num_lines: show_content.then_some(content_lines.len()),
         num_matches: (output_mode == "count").then_some(total_matches),
-        applied_limit,
+        mode: Some(output_mode),
+        applied_limit: if show_content {
+            content_limit
+        } else {
+            file_limit
+        },
         applied_offset,
     })
 }
@@ -375,7 +378,8 @@ fn collect_search_files(base_path: &Path) -> io::Result<Vec<PathBuf>> {
     }
 
     let mut files = Vec::new();
-    for entry in WalkDir::new(base_path) {
+    // Each page is a fresh walk. Directory iteration order varies by filesystem.
+    for entry in WalkDir::new(base_path).sort_by_file_name() {
         let entry = entry.map_err(|error| io::Error::other(error.to_string()))?;
         if entry.file_type().is_file() {
             files.push(entry.path().to_path_buf());
@@ -408,21 +412,20 @@ fn matches_optional_filters(
 
 fn apply_limit<T>(
     items: Vec<T>,
-    limit: Option<usize>,
+    limit: usize,
     offset: Option<usize>,
 ) -> (Vec<T>, Option<usize>, Option<usize>) {
     let offset_value = offset.unwrap_or(0);
     let mut items = items.into_iter().skip(offset_value).collect::<Vec<_>>();
-    let explicit_limit = limit.unwrap_or(250);
-    if explicit_limit == 0 {
+    if limit == 0 {
         return (items, None, (offset_value > 0).then_some(offset_value));
     }
 
-    let truncated = items.len() > explicit_limit;
-    items.truncate(explicit_limit);
+    let truncated = items.len() > limit;
+    items.truncate(limit);
     (
         items,
-        truncated.then_some(explicit_limit),
+        truncated.then_some(limit),
         (offset_value > 0).then_some(offset_value),
     )
 }
@@ -546,6 +549,81 @@ mod tests {
         })
         .expect("grep should succeed");
         assert!(grep_output.content.unwrap_or_default().contains("hello"));
+    }
+
+    #[test]
+    fn grep_pages_overlapping_context_in_source_order() {
+        let path = temp_path("grep-context");
+        std::fs::write(&path, "before\nhit\nhit\nafter\ngap\nlast\nhit\n").unwrap();
+        let mut input: GrepSearchInput = serde_json::from_value(serde_json::json!({
+            "pattern": "hit", "path": path, "output_mode": "content",
+            "-C": 1, "offset": 2, "head_limit": 3
+        }))
+        .unwrap();
+        let file = path.canonicalize().unwrap();
+        let file = file.display();
+        let page = grep_search(&input).unwrap();
+        assert_eq!(
+            page.content.unwrap(),
+            format!("{file}:3:hit\n{file}:4:after\n{file}:6:last")
+        );
+        assert_eq!(page.applied_limit, Some(3));
+        assert_eq!(page.applied_offset, Some(2));
+
+        input.offset = Some(3);
+        let tail = grep_search(&input).unwrap();
+        assert_eq!(
+            tail.content.unwrap(),
+            format!("{file}:4:after\n{file}:6:last\n{file}:7:hit")
+        );
+        assert_eq!(tail.applied_limit, None);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn grep_content_page_crosses_files_in_stable_path_order() {
+        let dir = temp_path("grep-page-order");
+        std::fs::create_dir(&dir).unwrap();
+        // Creation order must not determine which context lines land on a page.
+        let last = dir.join("z.md");
+        let first = dir.join("a.md");
+        std::fs::write(&last, "start\r\nhit\r\nend\r\n").unwrap();
+        std::fs::write(&first, "hit\nhit\nlast\n").unwrap();
+        let mut input: GrepSearchInput = serde_json::from_value(serde_json::json!({
+            "pattern": "hit", "path": dir, "output_mode": "content",
+            "-n": false, "-C": 1, "offset": 2, "head_limit": 2
+        }))
+        .unwrap();
+        let page = grep_search(&input).unwrap();
+        let a = first.canonicalize().unwrap();
+        let z = last.canonicalize().unwrap();
+        assert_eq!(
+            page.content.unwrap(),
+            format!("{}:last\n{}:start", a.display(), z.display())
+        );
+        assert_eq!(page.num_lines, Some(2));
+        assert_eq!(page.applied_limit, Some(2));
+        input.offset = Some(4);
+        let tail = grep_search(&input).unwrap();
+        assert_eq!(
+            tail.content.unwrap(),
+            format!("{0}:hit\n{0}:end", z.display())
+        );
+        assert_eq!(tail.applied_limit, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn grep_clamps_large_context_to_file_end() {
+        let path = temp_path("grep-large-context");
+        std::fs::write(&path, "before\nhit\nafter\n").unwrap();
+        let input = serde_json::from_value(serde_json::json!({
+            "pattern": "hit", "path": path, "output_mode": "content", "-A": usize::MAX
+        }))
+        .unwrap();
+        let output = grep_search(&input).unwrap();
+        assert_eq!(output.num_lines, Some(2));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -2084,7 +2084,11 @@ mod tests {
                 } => {
                     assert_eq!(server_name, "alpha");
                     assert_eq!(method, "tools/call");
-                    assert_eq!(source.kind(), ErrorKind::UnexpectedEof);
+                    // The child can exit before the request write or before the response read.
+                    assert!(matches!(
+                        source.kind(),
+                        ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof
+                    ));
                 }
                 other => panic!("expected transport error, got {other:?}"),
             }
