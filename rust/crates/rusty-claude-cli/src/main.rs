@@ -4711,6 +4711,7 @@ fn format_search_filenames(parsed: &serde_json::Value) -> String {
             files
                 .iter()
                 .filter_map(|value| value.as_str())
+                .filter(|name| !name.is_empty())
                 .take(8)
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -6566,6 +6567,21 @@ UU conflicted.rs",
         assert!(help.contains("Up/Down"));
         assert!(help.contains("Tab"));
         assert!(help.contains("Shift+Enter/Ctrl+J"));
+    }
+
+    #[test]
+    fn empty_filename_entries_do_not_use_preview_slots() {
+        let result = json!({
+            "filenames": ["", "one", 2, "two", "three", "", "four", "five", "six", "seven", "eight", "nine"],
+            "content": "  \n "
+        });
+        for tool in ["Glob", "Grep"] {
+            let rendered = format_tool_result(tool, &result.to_string(), false);
+            assert_eq!(
+                rendered.split_once('\n').unwrap().1,
+                "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight"
+            );
+        }
     }
 
     #[test]
