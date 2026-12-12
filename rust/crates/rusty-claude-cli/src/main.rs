@@ -4733,21 +4733,24 @@ fn format_glob_result(icon: &str, parsed: &serde_json::Value) -> String {
 }
 
 fn format_grep_result(icon: &str, parsed: &serde_json::Value) -> String {
-    let num_matches = parsed
-        .get("numMatches")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let num_files = parsed
-        .get("numFiles")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let content = parsed
-        .get("content")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default();
-    let summary = format!(
-        "{icon} \x1b[38;5;245mgrep_search\x1b[0m {num_matches} matches across {num_files} files"
-    );
+    let num_files = parsed["numFiles"].as_u64().unwrap_or(0);
+    let files = if num_files == 1 { "file" } else { "files" };
+    let detail = if let Some(count) = parsed["numMatches"].as_u64() {
+        let matches = if count == 1 { "match" } else { "matches" };
+        // Count mode totals all matches, but numFiles only counts the current page.
+        if parsed["appliedLimit"].is_null() && parsed["appliedOffset"].is_null() {
+            format!("{count} {matches} across {num_files} {files}")
+        } else {
+            format!("{count} {matches}")
+        }
+    } else if let Some(lines) = parsed["numLines"].as_u64() {
+        let unit = if lines == 1 { "line" } else { "lines" };
+        format!("{lines} {unit} returned")
+    } else {
+        format!("{num_files} matching {files} returned")
+    };
+    let summary = format!("{icon} \x1b[38;5;245mgrep_search\x1b[0m {detail}");
+    let content = parsed["content"].as_str().unwrap_or_default();
     if content.trim().is_empty() {
         with_search_filenames(summary, parsed)
     } else {
@@ -6604,6 +6607,42 @@ UU conflicted.rs",
         result["content"] = json!("matched line");
         let rendered = format_tool_result("Grep", &result.to_string(), false);
         assert_eq!(rendered.split_once('\n').unwrap().1, "matched line");
+    }
+
+    #[test]
+    fn grep_summary_uses_the_counts_reported_by_each_mode() {
+        let _guard = env_lock();
+        let dir = temp_workspace("grep");
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            fs::write(dir.join(name), "hit hit\n").unwrap();
+        }
+        for (mut input, expected) in [
+            (json!({}), "2 matching files returned"),
+            (json!({"head_limit": 1}), "1 matching file returned"),
+            (json!({"offset": 2}), "0 matching files returned"),
+            (json!({"output_mode": "content"}), "2 lines returned"),
+            (
+                json!({"output_mode": "content", "offset": 1}),
+                "1 line returned",
+            ),
+            (json!({"output_mode": "count"}), "4 matches across 2 files"),
+            (
+                json!({"output_mode": "count", "head_limit": 1}),
+                "4 matches",
+            ),
+            (json!({"output_mode": "count", "offset": 1}), "4 matches"),
+        ] {
+            input["path"] = json!(dir);
+            input["pattern"] = json!("hit");
+            let output = tools::execute_tool("grep_search", &input).unwrap();
+            let result = format_tool_result("grep_search", &output, false);
+            assert!(
+                result.lines().next().unwrap().ends_with(expected),
+                "{result}"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
