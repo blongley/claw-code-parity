@@ -4728,35 +4728,33 @@ fn format_glob_result(icon: &str, parsed: &serde_json::Value) -> String {
 }
 
 fn format_grep_result(icon: &str, parsed: &serde_json::Value) -> String {
-    let num_matches = parsed
-        .get("numMatches")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let num_files = parsed
-        .get("numFiles")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let content = parsed
-        .get("content")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default();
-    let filenames = format_filenames(parsed);
-    let summary = format!(
-        "{icon} \x1b[38;5;245mgrep_search\x1b[0m {num_matches} matches across {num_files} files"
-    );
-    if !content.trim().is_empty() {
-        format!(
-            "{summary}\n{}",
-            truncate_output_for_display(
-                content,
-                TOOL_OUTPUT_DISPLAY_MAX_LINES,
-                TOOL_OUTPUT_DISPLAY_MAX_CHARS,
-            )
-        )
-    } else if !filenames.is_empty() {
-        format!("{summary}\n{filenames}")
+    let (count, singular, plural) = if let Some(matches) = parsed["numMatches"].as_u64() {
+        (matches, "match total", "matches total")
+    } else if let Some(lines) = parsed["numLines"].as_u64() {
+        (lines, "line returned", "lines returned")
     } else {
+        (
+            parsed["numFiles"].as_u64().unwrap_or(0),
+            "file returned",
+            "files returned",
+        )
+    };
+    let label = if count == 1 { singular } else { plural };
+    let summary = format!("{icon} \x1b[38;5;245mgrep_search\x1b[0m {count} {label}");
+    let content = parsed["content"].as_str().unwrap_or_default();
+    let preview = if content.trim().is_empty() {
+        format_filenames(parsed)
+    } else {
+        truncate_output_for_display(
+            content,
+            TOOL_OUTPUT_DISPLAY_MAX_LINES,
+            TOOL_OUTPUT_DISPLAY_MAX_CHARS,
+        )
+    };
+    if preview.is_empty() {
         summary
+    } else {
+        format!("{summary}\n{preview}")
     }
 }
 
@@ -6565,6 +6563,30 @@ UU conflicted.rs",
         );
         assert!(done.contains("📄 Read src/main.rs"));
         assert!(done.contains("hello"));
+    }
+
+    #[test]
+    fn grep_previews_distinguish_total_matches_from_page_sizes() {
+        for (output, expected) in [
+            (
+                json!({"numMatches": 5, "numFiles": 0, "appliedOffset": 2}),
+                "5 matches total",
+            ),
+            (
+                json!({"numLines": 1, "numFiles": 0, "content": "a:2:hit"}),
+                "1 line returned",
+            ),
+            (
+                json!({"numFiles": 2, "filenames": ["a", "b"]}),
+                "2 files returned",
+            ),
+        ] {
+            let rendered = format_tool_result("grep_search", &output.to_string(), false);
+            assert!(
+                rendered.lines().next().unwrap().ends_with(expected),
+                "{rendered}"
+            );
+        }
     }
 
     #[test]

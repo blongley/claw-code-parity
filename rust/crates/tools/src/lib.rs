@@ -319,7 +319,11 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                     "-n": { "type": "boolean" },
                     "-i": { "type": "boolean" },
                     "type": { "type": "string" },
-                    "head_limit": { "type": "integer", "minimum": 1 },
+                    "head_limit": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Maximum results per page. Defaults to 250. Use 0 for no limit."
+                    },
                     "offset": { "type": "integer", "minimum": 0 },
                     "multiline": { "type": "boolean" }
                 },
@@ -5062,6 +5066,15 @@ mod tests {
 
         std::env::set_current_dir(&original_dir).expect("restore cwd");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn grep_schema_allows_unlimited_pages() {
+        let grep = mvp_tool_specs()
+            .into_iter()
+            .find(|spec| spec.name == "grep_search")
+            .unwrap();
+        assert_eq!(grep.input_schema["properties"]["head_limit"]["minimum"], 0);
     }
 
     #[test]
