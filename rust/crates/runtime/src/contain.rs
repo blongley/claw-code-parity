@@ -2038,6 +2038,27 @@ mod tests {
     }
 
     #[test]
+    fn nested_signal_guards_restore_the_exact_calling_thread_mask() {
+        let mask = || {
+            let status =
+                std::fs::read_to_string("/proc/thread-self/status").expect("thread status");
+            status_mask(&status, "SigBlk")
+        };
+        let original = mask();
+        {
+            let _outer = BlockedSignal::new(libc::SIGUSR1);
+            let outer = original | signal_bit(libc::SIGUSR1);
+            assert_eq!(mask(), outer);
+            {
+                let _inner = BlockedSignal::new(libc::SIGPIPE);
+                assert_eq!(mask(), outer | signal_bit(libc::SIGPIPE));
+            }
+            assert_eq!(mask(), outer);
+        }
+        assert_eq!(mask(), original);
+    }
+
+    #[test]
     fn command_starts_with_the_signal_state_of_a_std_child() {
         let _guard = crate::test_env_lock();
         let pipe_bit = signal_bit(libc::SIGPIPE);
