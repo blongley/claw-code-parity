@@ -2634,8 +2634,7 @@ fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, Box<dyn std::er
             .modified()
             .ok()
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_millis())
-            .unwrap_or_default();
+            .map_or(0, |duration| duration.as_millis());
         let (id, message_count, parent_session_id, branch_name) =
             match Session::load_from_path(&path) {
                 Ok(session) => {
@@ -4281,7 +4280,7 @@ fn final_assistant_text(summary: &runtime::TurnSummary) -> String {
     summary
         .assistant_messages
         .last()
-        .map(|message| {
+        .map_or_else(String::new, |message| {
             message
                 .blocks
                 .iter()
@@ -4292,7 +4291,6 @@ fn final_assistant_text(summary: &runtime::TurnSummary) -> String {
                 .collect::<Vec<_>>()
                 .join("")
         })
-        .unwrap_or_default()
 }
 
 fn collect_tool_uses(summary: &runtime::TurnSummary) -> Vec<serde_json::Value> {
@@ -4460,8 +4458,7 @@ fn format_tool_call_start(name: &str, input: &str) -> String {
             format!(
                 "\x1b[1;33m📝 Editing {path}\x1b[0m{}",
                 format_patch_preview(old_value, new_value)
-                    .map(|preview| format!("\n{preview}"))
-                    .unwrap_or_default()
+                    .map_or_else(String::new, |preview| format!("\n{preview}"))
             )
         }
         "glob_search" | "Glob" => format_search_start("🔎 Glob", &parsed),
@@ -4706,15 +4703,11 @@ fn format_edit_result(icon: &str, parsed: &serde_json::Value) -> String {
     }
 }
 
-fn format_glob_result(icon: &str, parsed: &serde_json::Value) -> String {
-    let num_files = parsed
-        .get("numFiles")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let filenames = parsed
+fn format_search_filenames(parsed: &serde_json::Value) -> String {
+    parsed
         .get("filenames")
         .and_then(|value| value.as_array())
-        .map(|files| {
+        .map_or_else(String::new, |files| {
             files
                 .iter()
                 .filter_map(|value| value.as_str())
@@ -4722,7 +4715,14 @@ fn format_glob_result(icon: &str, parsed: &serde_json::Value) -> String {
                 .collect::<Vec<_>>()
                 .join("\n")
         })
-        .unwrap_or_default();
+}
+
+fn format_glob_result(icon: &str, parsed: &serde_json::Value) -> String {
+    let num_files = parsed
+        .get("numFiles")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let filenames = format_search_filenames(parsed);
     if filenames.is_empty() {
         format!("{icon} \x1b[38;5;245mglob_search\x1b[0m matched {num_files} files")
     } else {
@@ -4731,33 +4731,28 @@ fn format_glob_result(icon: &str, parsed: &serde_json::Value) -> String {
 }
 
 fn format_grep_result(icon: &str, parsed: &serde_json::Value) -> String {
-    let num_matches = parsed
-        .get("numMatches")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let num_files = parsed
-        .get("numFiles")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
+    let num_files = parsed["numFiles"].as_u64().unwrap_or(0);
+    let files = if num_files == 1 { "file" } else { "files" };
+    let detail = if let Some(matches) = parsed["numMatches"].as_u64() {
+        let unit = if matches == 1 { "match" } else { "matches" };
+        // Counts cover all matches, even when the filename list is paginated.
+        if parsed["appliedLimit"].is_null() && parsed["appliedOffset"].is_null() {
+            format!("{matches} {unit} across {num_files} {files}")
+        } else {
+            format!("{matches} {unit} total, {num_files} {files} returned")
+        }
+    } else if let Some(lines) = parsed["numLines"].as_u64() {
+        let unit = if lines == 1 { "line" } else { "lines" };
+        format!("{lines} {unit} returned")
+    } else {
+        format!("{num_files} {files} returned")
+    };
     let content = parsed
         .get("content")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
-    let filenames = parsed
-        .get("filenames")
-        .and_then(|value| value.as_array())
-        .map(|files| {
-            files
-                .iter()
-                .filter_map(|value| value.as_str())
-                .take(8)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
-    let summary = format!(
-        "{icon} \x1b[38;5;245mgrep_search\x1b[0m {num_matches} matches across {num_files} files"
-    );
+    let filenames = format_search_filenames(parsed);
+    let summary = format!("{icon} \x1b[38;5;245mgrep_search\x1b[0m {detail}");
     if !content.trim().is_empty() {
         format!(
             "{summary}\n{}",
@@ -6579,6 +6574,38 @@ UU conflicted.rs",
         );
         assert!(done.contains("📄 Read src/main.rs"));
         assert!(done.contains("hello"));
+    }
+
+    #[test]
+    fn grep_summary_uses_the_metric_returned_by_each_mode() {
+        let files = format_tool_result(
+            "grep_search",
+            r#"{"numMatches":null,"numFiles":2,"filenames":["a","b"]}"#,
+            false,
+        );
+        assert!(files.ends_with("2 files returned\na\nb"), "{files}");
+        let content = format_tool_result(
+            "grep_search",
+            r#"{"numMatches":null,"numFiles":0,"numLines":2,"content":"a:2:x\na:3:y"}"#,
+            false,
+        );
+        assert!(
+            content.ends_with("2 lines returned\na:2:x\na:3:y"),
+            "{content}"
+        );
+        let count = format_tool_result("grep_search", r#"{"numMatches":3,"numFiles":2}"#, false);
+        assert!(count.ends_with("3 matches across 2 files"), "{count}");
+        let one = format_tool_result("grep_search", r#"{"numMatches":1,"numFiles":1}"#, false);
+        assert!(one.ends_with("1 match across 1 file"), "{one}");
+        let page = format_tool_result(
+            "grep_search",
+            r#"{"numMatches":3,"numFiles":0,"appliedOffset":2}"#,
+            false,
+        );
+        assert!(
+            page.ends_with("3 matches total, 0 files returned"),
+            "{page}"
+        );
     }
 
     #[test]

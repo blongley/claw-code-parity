@@ -314,11 +314,7 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
             continue;
         }
 
-        let mut matches = file_contents
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| regex.is_match(line))
-            .peekable();
+        let mut matches = matching_line_ranges(&regex, &file_contents, multiline).peekable();
         if matches.peek().is_none() {
             continue;
         }
@@ -331,9 +327,9 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
 
         // Advance a single cursor through the context windows so overlaps are emitted once.
         let mut lines = file_contents.lines().enumerate().peekable();
-        'matches: for (index, _) in matches {
-            let start = index.saturating_sub(before);
-            let end = index.saturating_add(after);
+        'matches: for (first, last) in matches {
+            let start = first.saturating_sub(before);
+            let end = last.saturating_add(after);
             while let Some((current, line)) = lines.next_if(|(number, _)| *number <= end) {
                 if current < start {
                     continue;
@@ -370,6 +366,32 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
             file_limit
         },
         applied_offset,
+    })
+}
+
+fn matching_line_ranges<'a>(
+    regex: &'a regex::Regex,
+    contents: &'a str,
+    multiline: bool,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let mut lines = contents.lines().enumerate();
+    let mut matches = multiline.then(|| regex.find_iter(contents));
+    let (mut offset, mut line) = (0, 0);
+    std::iter::from_fn(move || {
+        let Some(matches) = &mut matches else {
+            return lines
+                .find(|(_, text)| regex.is_match(text))
+                .map(|(i, _)| (i, i));
+        };
+
+        // Matches are ordered and disjoint. Count newlines only since the previous match.
+        let hit = matches.next()?;
+        let first = line + contents[offset..hit.start()].matches('\n').count();
+        line = first + hit.as_str().matches('\n').count();
+        offset = hit.end();
+        // A terminating newline belongs to the preceding line.
+        let last = line - usize::from(hit.as_str().ends_with('\n'));
+        Some((first, last))
     })
 }
 
@@ -579,6 +601,50 @@ mod tests {
         assert_eq!(grep_search(&input).unwrap().num_matches, Some(0));
         input.multiline = Some(true);
         assert_eq!(grep_search(&input).unwrap().num_matches, Some(1));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn grep_multiline_finds_files_and_pages_all_matched_lines() {
+        let path = temp_path("grep-multiline");
+        std::fs::write(&path, "before\r\nα\r\n\r\nend\r\nafter\r\n").unwrap();
+        let mut input: GrepSearchInput = serde_json::from_value(serde_json::json!({
+            "pattern": "α.*end", "path": path
+        }))
+        .unwrap();
+        assert_eq!(grep_search(&input).unwrap().num_files, 0);
+
+        input.multiline = Some(true);
+        let file = path.canonicalize().unwrap().display().to_string();
+        assert_eq!(grep_search(&input).unwrap().filenames, [file.as_str()]);
+
+        input.output_mode = Some("content".into());
+        input.context = Some(1);
+        input.offset = Some(1);
+        input.head_limit = Some(3);
+        let page = grep_search(&input).unwrap();
+        assert_eq!(
+            page.content.unwrap(),
+            format!("{file}:2:α\n{file}:3:\n{file}:4:end")
+        );
+        assert_eq!(page.applied_limit, Some(3));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn grep_multiline_excludes_the_line_after_a_matched_newline() {
+        let path = temp_path("grep-newline");
+        std::fs::write(&path, "skip\nhit\nskip\nhit\nlast").unwrap();
+        let input = serde_json::from_value(serde_json::json!({
+            "pattern": "hit\n", "path": path, "multiline": true, "output_mode": "content"
+        }))
+        .unwrap();
+        let file = path.canonicalize().unwrap();
+        let file = file.display();
+        assert_eq!(
+            grep_search(&input).unwrap().content.unwrap(),
+            format!("{file}:2:hit\n{file}:4:hit")
+        );
         std::fs::remove_file(path).unwrap();
     }
 
