@@ -326,7 +326,12 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         }
 
         // Advance a single cursor through the context windows so overlaps are emitted once.
-        let mut lines = file_contents.lines().enumerate().peekable();
+        // An empty file can still satisfy a whole-file anchor at byte zero.
+        let mut lines = file_contents
+            .lines()
+            .chain(file_contents.is_empty().then_some(""))
+            .enumerate()
+            .peekable();
         'matches: for (first, last) in matches {
             let start = first.saturating_sub(before);
             let end = last.saturating_add(after);
@@ -388,6 +393,11 @@ fn matching_line_ranges<'a>(
         // Regex spans are non-overlapping. Scan each byte at most once to locate them.
         let span = spans.next()?;
         line += contents[cursor..span.start()].matches('\n').count();
+        // str::lines doesn't synthesize another line after a final terminator.
+        // Associate a zero-width EOF hit with the last physical line.
+        if span.start() == contents.len() && contents.ends_with('\n') {
+            return Some((line - 1, line - 1));
+        }
         let first = line;
         line += span.as_str().matches('\n').count();
         cursor = span.end();
@@ -678,6 +688,35 @@ mod tests {
         for mode in ["count", "files_with_matches", "content"] {
             input.output_mode = Some(mode.into());
             assert_eq!(grep_search(&input).unwrap().num_files, 0, "{mode}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn grep_multiline_can_display_a_zero_width_match_at_eof() {
+        let path = temp_path("grep-multiline-eof");
+        let mut input: GrepSearchInput = serde_json::from_value(serde_json::json!({
+            "pattern": r"\z", "path": path, "multiline": true
+        }))
+        .unwrap();
+        for (contents, expected) in [
+            ("one\nécho\r\n", "2:écho"),
+            ("one\nécho", "2:écho"),
+            ("one\n\n", "2:"),
+            ("", "1:"),
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            let file = path.canonicalize().unwrap();
+            input.output_mode = Some("count".into());
+            assert_eq!(grep_search(&input).unwrap().num_matches, Some(1));
+            input.output_mode = Some("content".into());
+            let result = grep_search(&input).unwrap();
+            assert_eq!(result.num_files, 1);
+            assert_eq!(result.num_lines, Some(1), "{contents:?}");
+            assert_eq!(
+                result.content.unwrap(),
+                format!("{}:{expected}", file.display())
+            );
         }
         std::fs::remove_file(path).unwrap();
     }
