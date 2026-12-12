@@ -2063,21 +2063,18 @@ mod tests {
         let _guard = crate::test_env_lock();
         let pipe_bit = signal_bit(libc::SIGPIPE);
         let usr1_bit = signal_bit(libc::SIGUSR1);
-        // std's runtime ignores SIGPIPE in this test binary. Blocking SIGUSR1
-        // in this thread gives the mask comparison something to compare: a
-        // std child inherits the caller's mask, so the command must too.
+        // Resetting a disposition must not unblock that signal or disturb
+        // unrelated bits in the caller's mask.
         let _blocked = BlockedSignal::new(libc::SIGUSR1);
+        let _blocked_pipe = BlockedSignal::new(libc::SIGPIPE);
         let own = std::fs::read_to_string("/proc/thread-self/status").expect("own status");
-        assert_ne!(
-            status_mask(&own, "SigIgn") & pipe_bit,
-            0,
-            "SIGPIPE not ignored"
+        // -Zon-broken-pipe=kill and inherit can start with SIG_DFL.
+        assert_eq!(
+            super::sigpipe_ignored(),
+            status_mask(&own, "SigIgn") & pipe_bit != 0
         );
-        assert_ne!(
-            status_mask(&own, "SigBlk") & usr1_bit,
-            0,
-            "SIGUSR1 not blocked"
-        );
+        let blocked = pipe_bit | usr1_bit;
+        assert_eq!(status_mask(&own, "SigBlk") & blocked, blocked);
 
         let mut probe = std::process::Command::new("cat");
         probe.arg("/proc/self/status");
@@ -2098,7 +2095,7 @@ mod tests {
             signal_state(&spawned),
             "the command must start the way a std::process::Command child does"
         );
-        assert_ne!(status_mask(&contained, "SigBlk") & usr1_bit, 0);
+        assert_eq!(status_mask(&contained, "SigBlk") & blocked, blocked);
     }
 
     fn signal_bit(signal: i32) -> u64 {

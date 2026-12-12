@@ -221,6 +221,26 @@ pub fn resolve_sandbox_status_for_request(request: &SandboxRequest, cwd: &Path) 
     }
 }
 
+fn unshare_args(command: &str, network: bool) -> impl Iterator<Item = &str> {
+    let flags = [
+        "--user",
+        "--map-root-user",
+        "--mount",
+        "--ipc",
+        "--pid",
+        "--uts",
+        "--fork",
+    ];
+    // PID 1 ignores default-action signals such as SIGPIPE. Keep a waiting
+    // shell as init so the user's shell can die when its reader exits. The
+    // explicit exit prevents a last-command exec, and "$@" preserves argv.
+    flags
+        .into_iter()
+        .chain(network.then_some("--net"))
+        .chain(["sh", "-c", r#""$@"; exit $?"#, "sh"])
+        .chain(["sh", "-lc", command])
+}
+
 #[must_use]
 pub fn build_linux_sandbox_command(
     command: &str,
@@ -233,26 +253,6 @@ pub fn build_linux_sandbox_command(
     {
         return None;
     }
-
-    let mut args = vec![
-        "--user".to_string(),
-        "--map-root-user".to_string(),
-        "--mount".to_string(),
-        "--ipc".to_string(),
-        "--pid".to_string(),
-        "--uts".to_string(),
-        "--fork".to_string(),
-    ];
-    if status.network_active {
-        args.push("--net".to_string());
-    }
-    // PID 1 ignores default-action signals such as SIGPIPE. Keep a waiting
-    // shell as init so the user's shell can die when its reader exits. The
-    // explicit exit prevents a last-command exec, and "$@" preserves argv.
-    args.extend(["sh", "-c", r#""$@"; exit $?"#, "sh"].map(String::from));
-    args.push("sh".to_string());
-    args.push("-lc".to_string());
-    args.push(command.to_string());
 
     let sandbox_home = cwd.join(".sandbox-home");
     let sandbox_tmp = cwd.join(".sandbox-tmp");
@@ -274,7 +274,9 @@ pub fn build_linux_sandbox_command(
 
     Some(LinuxSandboxCommand {
         program: "unshare".to_string(),
-        args,
+        args: unshare_args(command, status.network_active)
+            .map(String::from)
+            .collect(),
         env,
     })
 }
@@ -363,18 +365,7 @@ fn unshare_launcher_works() -> bool {
     }
 
     let works = Command::new("unshare")
-        .args([
-            "--user",
-            "--map-root-user",
-            "--mount",
-            "--ipc",
-            "--pid",
-            "--uts",
-            "--fork",
-            "sh",
-            "-lc",
-            "printf probe",
-        ])
+        .args(unshare_args("printf probe", false))
         .env("HOME", &home)
         .env("TMPDIR", &tmp)
         .stdin(Stdio::null())
@@ -456,29 +447,20 @@ mod tests {
         assert_eq!(request.allowed_mounts, vec!["tmp"]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn builds_linux_launcher_with_network_flag_when_requested() {
-        let config = SandboxConfig::default();
-        let status = super::resolve_sandbox_status_for_request(
-            &config.resolve_request(
-                Some(true),
-                Some(true),
-                Some(true),
-                Some(FilesystemIsolationMode::WorkspaceOnly),
-                None,
-            ),
-            Path::new("/workspace"),
-        );
-
-        if let Some(launcher) =
-            build_linux_sandbox_command("printf hi", Path::new("/workspace"), &status)
-        {
+        let _support = super::override_namespace_support(true, true);
+        let cwd = Path::new("/workspace");
+        for network in [false, true] {
+            let request =
+                SandboxConfig::default().resolve_request(None, None, Some(network), None, None);
+            let status = resolve_sandbox_status_for_request(&request, cwd);
+            let launcher =
+                build_linux_sandbox_command("printf hi", cwd, &status).expect("namespace launcher");
             assert_eq!(launcher.program, "unshare");
             assert!(launcher.args.iter().any(|arg| arg == "--mount"));
-            assert_eq!(
-                launcher.args.iter().any(|arg| arg == "--net"),
-                status.network_active
-            );
+            assert_eq!(launcher.args.iter().any(|arg| arg == "--net"), network);
         }
     }
 

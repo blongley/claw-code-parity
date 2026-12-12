@@ -4703,27 +4703,33 @@ fn format_edit_result(icon: &str, parsed: &serde_json::Value) -> String {
     }
 }
 
+fn with_search_filenames(mut summary: String, parsed: &serde_json::Value) -> String {
+    let filenames = parsed
+        .get("filenames")
+        .and_then(serde_json::Value::as_array)
+        .map_or_else(String::new, |files| {
+            files
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty())
+                .take(8)
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+    if !filenames.is_empty() {
+        summary.push('\n');
+        summary.push_str(&filenames);
+    }
+    summary
+}
+
 fn format_glob_result(icon: &str, parsed: &serde_json::Value) -> String {
     let num_files = parsed
         .get("numFiles")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    let filenames = parsed
-        .get("filenames")
-        .and_then(|value| value.as_array())
-        .map_or_else(String::new, |files| {
-            files
-                .iter()
-                .filter_map(|value| value.as_str())
-                .take(8)
-                .collect::<Vec<_>>()
-                .join("\n")
-        });
-    if filenames.is_empty() {
-        format!("{icon} \x1b[38;5;245mglob_search\x1b[0m matched {num_files} files")
-    } else {
-        format!("{icon} \x1b[38;5;245mglob_search\x1b[0m matched {num_files} files\n{filenames}")
-    }
+    let summary = format!("{icon} \x1b[38;5;245mglob_search\x1b[0m matched {num_files} files");
+    with_search_filenames(summary, parsed)
 }
 
 fn format_grep_result(icon: &str, parsed: &serde_json::Value) -> String {
@@ -4739,21 +4745,12 @@ fn format_grep_result(icon: &str, parsed: &serde_json::Value) -> String {
         .get("content")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
-    let filenames = parsed
-        .get("filenames")
-        .and_then(|value| value.as_array())
-        .map_or_else(String::new, |files| {
-            files
-                .iter()
-                .filter_map(|value| value.as_str())
-                .take(8)
-                .collect::<Vec<_>>()
-                .join("\n")
-        });
     let summary = format!(
         "{icon} \x1b[38;5;245mgrep_search\x1b[0m {num_matches} matches across {num_files} files"
     );
-    if !content.trim().is_empty() {
+    if content.trim().is_empty() {
+        with_search_filenames(summary, parsed)
+    } else {
         format!(
             "{summary}\n{}",
             truncate_output_for_display(
@@ -4762,10 +4759,6 @@ fn format_grep_result(icon: &str, parsed: &serde_json::Value) -> String {
                 TOOL_OUTPUT_DISPLAY_MAX_CHARS,
             )
         )
-    } else if !filenames.is_empty() {
-        format!("{summary}\n{filenames}")
-    } else {
-        summary
     }
 }
 
@@ -6595,6 +6588,36 @@ UU conflicted.rs",
         assert_eq!(format_tool_call_start("Edit", "{}").lines().count(), 3);
         for tool in ["Glob", "Grep"] {
             assert!(!format_tool_result(tool, "{}", false).contains('\n'));
+        }
+    }
+
+    #[test]
+    fn search_previews_limit_valid_filenames_and_prefer_grep_content() {
+        let mut result = json!({"filenames": ["a", null, "b", "c", "d", "e", "f", "g", "h", "i"]});
+        for tool in ["Glob", "Grep"] {
+            let rendered = format_tool_result(tool, &result.to_string(), false);
+            assert_eq!(
+                rendered.split_once('\n').unwrap().1,
+                "a\nb\nc\nd\ne\nf\ng\nh"
+            );
+        }
+        result["content"] = json!("matched line");
+        let rendered = format_tool_result("Grep", &result.to_string(), false);
+        assert_eq!(rendered.split_once('\n').unwrap().1, "matched line");
+    }
+
+    #[test]
+    fn empty_filename_entries_do_not_use_preview_slots() {
+        let result = json!({
+            "filenames": ["", "one", 2, "two", "three", "", "four", "five", "six", "seven", "eight", "nine"],
+            "content": "  \n "
+        });
+        for tool in ["Glob", "Grep"] {
+            let rendered = format_tool_result(tool, &result.to_string(), false);
+            assert_eq!(
+                rendered.split_once('\n').unwrap().1,
+                "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight"
+            );
         }
     }
 
