@@ -4288,8 +4288,7 @@ fn final_assistant_text(summary: &runtime::TurnSummary) -> String {
                     ContentBlock::Text { text } => Some(text.as_str()),
                     _ => None,
                 })
-                .collect::<Vec<_>>()
-                .join("")
+                .collect()
         })
 }
 
@@ -4703,22 +4702,24 @@ fn format_edit_result(icon: &str, parsed: &serde_json::Value) -> String {
     }
 }
 
+fn format_filenames(parsed: &serde_json::Value) -> String {
+    parsed
+        .get("filenames")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .take(8)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn format_glob_result(icon: &str, parsed: &serde_json::Value) -> String {
     let num_files = parsed
         .get("numFiles")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    let filenames = parsed
-        .get("filenames")
-        .and_then(|value| value.as_array())
-        .map_or_else(String::new, |files| {
-            files
-                .iter()
-                .filter_map(|value| value.as_str())
-                .take(8)
-                .collect::<Vec<_>>()
-                .join("\n")
-        });
+    let filenames = format_filenames(parsed);
     if filenames.is_empty() {
         format!("{icon} \x1b[38;5;245mglob_search\x1b[0m matched {num_files} files")
     } else {
@@ -4739,17 +4740,7 @@ fn format_grep_result(icon: &str, parsed: &serde_json::Value) -> String {
         .get("content")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
-    let filenames = parsed
-        .get("filenames")
-        .and_then(|value| value.as_array())
-        .map_or_else(String::new, |files| {
-            files
-                .iter()
-                .filter_map(|value| value.as_str())
-                .take(8)
-                .collect::<Vec<_>>()
-                .join("\n")
-        });
+    let filenames = format_filenames(parsed);
     let summary = format!(
         "{icon} \x1b[38;5;245mgrep_search\x1b[0m {num_matches} matches across {num_files} files"
     );
@@ -6581,6 +6572,18 @@ UU conflicted.rs",
         );
         assert!(done.contains("📄 Read src/main.rs"));
         assert!(done.contains("hello"));
+    }
+
+    #[test]
+    fn search_previews_show_eight_filenames_unless_grep_has_content() {
+        let mut output = json!({"filenames": ["a", "b", "c", "d", "e", "f", "g", "h", "i"]});
+        for tool in ["glob_search", "grep_search"] {
+            let rendered = format_tool_result(tool, &output.to_string(), false);
+            assert!(rendered.ends_with("\na\nb\nc\nd\ne\nf\ng\nh"));
+        }
+        output["content"] = json!("i:1:hit");
+        let rendered = format_tool_result("grep_search", &output.to_string(), false);
+        assert_eq!(rendered.lines().skip(1).collect::<Vec<_>>(), ["i:1:hit"]);
     }
 
     #[test]
