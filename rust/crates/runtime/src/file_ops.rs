@@ -314,11 +314,7 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
             continue;
         }
 
-        let mut matches = file_contents
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| regex.is_match(line))
-            .peekable();
+        let mut matches = matching_line_ranges(&regex, &file_contents, multiline).peekable();
         if matches.peek().is_none() {
             continue;
         }
@@ -331,9 +327,9 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
 
         // Advance a single cursor through the context windows so overlaps are emitted once.
         let mut lines = file_contents.lines().enumerate().peekable();
-        'matches: for (index, _) in matches {
-            let start = index.saturating_sub(before);
-            let end = index.saturating_add(after);
+        'matches: for (first, last) in matches {
+            let start = first.saturating_sub(before);
+            let end = last.saturating_add(after);
             while let Some((current, line)) = lines.next_if(|(number, _)| *number <= end) {
                 if current < start {
                     continue;
@@ -370,6 +366,34 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         mode: Some(output_mode.to_owned()),
         applied_limit,
         applied_offset: (offset > 0).then_some(offset),
+    })
+}
+
+/// Inclusive, zero-based line ranges in source order.
+fn matching_line_ranges<'a>(
+    regex: &'a regex::Regex,
+    contents: &'a str,
+    multiline: bool,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let mut lines = contents.lines().enumerate();
+    let mut spans = multiline.then(|| regex.find_iter(contents));
+    let (mut cursor, mut line) = (0, 0);
+    std::iter::from_fn(move || {
+        let Some(spans) = &mut spans else {
+            return lines
+                .find(|(_, text)| regex.is_match(text))
+                .map(|(i, _)| (i, i));
+        };
+
+        // Regex spans are non-overlapping. Scan each byte at most once to locate them.
+        let span = spans.next()?;
+        line += contents[cursor..span.start()].matches('\n').count();
+        let first = line;
+        line += span.as_str().matches('\n').count();
+        cursor = span.end();
+        // A consumed newline belongs to the line it terminates.
+        let last = line - usize::from(span.as_str().ends_with('\n'));
+        Some((first, last))
     })
 }
 
@@ -624,6 +648,61 @@ mod tests {
         assert_eq!(grep_search(&input).unwrap().num_matches, Some(0));
         input.multiline = Some(true);
         assert_eq!(grep_search(&input).unwrap().num_matches, Some(1));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn grep_multiline_uses_whole_file_matches_in_every_mode() {
+        let path = temp_path("grep-multiline");
+        std::fs::write(&path, "before\r\nécho\r\nend\nafter\n").unwrap();
+        let mut input: GrepSearchInput = serde_json::from_value(serde_json::json!({
+            "pattern": "écho.*end", "path": path, "multiline": true
+        }))
+        .unwrap();
+        let file = path.canonicalize().unwrap();
+        let file = file.display();
+        assert_eq!(grep_search(&input).unwrap().filenames, [file.to_string()]);
+
+        input.output_mode = Some("content".into());
+        let page = grep_search(&input).unwrap();
+        assert_eq!(
+            page.content.unwrap(),
+            format!("{file}:2:écho\n{file}:3:end")
+        );
+        assert_eq!(page.num_lines, Some(2));
+
+        input.output_mode = Some("count".into());
+        assert_eq!(grep_search(&input).unwrap().num_matches, Some(1));
+
+        input.pattern = "^end$".into();
+        for mode in ["count", "files_with_matches", "content"] {
+            input.output_mode = Some(mode.into());
+            assert_eq!(grep_search(&input).unwrap().num_files, 0, "{mode}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn grep_multiline_pages_overlapping_context_and_excludes_the_next_line() {
+        let path = temp_path("grep-multiline-page");
+        std::fs::write(&path, "before\nhit\none\nhit\ntwo\nafter\nexcluded").unwrap();
+        let mut input: GrepSearchInput = serde_json::from_value(serde_json::json!({
+            "pattern": "hit\\n\\w+\\n", "path": path, "multiline": true,
+            "output_mode": "content", "-C": 1, "offset": 2, "head_limit": 3
+        }))
+        .unwrap();
+        let file = path.canonicalize().unwrap();
+        let file = file.display();
+        let page = grep_search(&input).unwrap();
+        assert_eq!(
+            page.content.unwrap(),
+            format!("{file}:3:one\n{file}:4:hit\n{file}:5:two")
+        );
+        assert_eq!(page.applied_limit, Some(3));
+        input.offset = Some(5);
+        let tail = grep_search(&input).unwrap();
+        assert_eq!(tail.content.unwrap(), format!("{file}:6:after"));
+        assert_eq!(tail.applied_limit, None);
         std::fs::remove_file(path).unwrap();
     }
 
