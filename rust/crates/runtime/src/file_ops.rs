@@ -584,6 +584,32 @@ mod tests {
     }
 
     #[test]
+    fn grep_blank_line_counts_match_unlimited_content_after_offset() {
+        let path = temp_path("grep-blank-lines");
+        std::fs::write(&path, "\r\none\r\n\r\n\nlast\n").unwrap();
+        let mut input: GrepSearchInput = serde_json::from_value(serde_json::json!({
+            "pattern": "^$", "path": path, "output_mode": "count"
+        }))
+        .unwrap();
+        let count = grep_search(&input).unwrap();
+        // The newline terminating "last" must not add another empty line.
+        assert_eq!(count.num_matches, Some(3));
+        input.output_mode = Some("content".into());
+        input.offset = Some(1);
+        input.head_limit = Some(0);
+        let page = grep_search(&input).unwrap();
+        let file = path.canonicalize().unwrap();
+        assert_eq!(
+            page.content.unwrap(),
+            format!("{0}:3:\n{0}:4:", file.display())
+        );
+        assert_eq!(page.num_lines, Some(2));
+        assert_eq!(page.applied_offset, Some(1));
+        assert_eq!(page.applied_limit, None);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn grep_pages_overlapping_context_in_source_order() {
         let path = temp_path("grep-context");
         std::fs::write(&path, "before\nhit\nhit\nafter\ngap\nlast\nhit\n").unwrap();
