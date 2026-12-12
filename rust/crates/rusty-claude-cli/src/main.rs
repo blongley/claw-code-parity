@@ -6590,6 +6590,39 @@ UU conflicted.rs",
     }
 
     #[test]
+    fn grep_summary_uses_the_tool_payload_for_an_offset_unlimited_page() {
+        let path = temp_workspace("grep-page");
+        fs::write(&path, "Écho\r\nother\nécho\nÉcho!\nécho").unwrap();
+        let file = path.canonicalize().unwrap();
+        let file = file.display();
+        for (mode, summary, body) in [
+            ("count", "3 matches total", String::new()),
+            ("files_with_matches", "0 files returned", String::new()),
+            (
+                "content",
+                "2 lines returned",
+                format!("{file}:3:écho\n{file}:5:écho"),
+            ),
+        ] {
+            let payload = tools::execute_tool(
+                "grep_search",
+                &json!({
+                    "path": path, "pattern": "^écho$", "-i": true,
+                    "output_mode": mode, "head_limit": 0, "offset": 1
+                }),
+            )
+            .unwrap();
+            for name in ["grep_search", "Grep"] {
+                let rendered = format_tool_result(name, &payload, false);
+                let (header, preview) = rendered.split_once('\n').unwrap_or((&rendered, ""));
+                assert!(header.ends_with(summary), "{rendered}");
+                assert_eq!(preview, body);
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn search_previews_show_eight_filenames_unless_grep_has_content() {
         let mut output = json!({"filenames": ["a", "b", "c", "d", "e", "f", "g", "h", "i"]});
         for tool in ["glob_search", "grep_search"] {
