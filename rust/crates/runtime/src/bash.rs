@@ -301,13 +301,9 @@ fn completed_output(
     // Match the timed namespace init's shell convention for signal deaths.
     #[cfg(unix)]
     let code = code.or_else(|| output.status.signal().map(|signal| 128 + signal));
-    let return_code_interpretation = code.and_then(|code| {
-        if code == 0 {
-            None
-        } else {
-            Some(format!("exit_code:{code}"))
-        }
-    });
+    let return_code_interpretation = code
+        .filter(|&code| code != 0)
+        .map(|code| format!("exit_code:{code}"));
 
     BashCommandOutput {
         stdout,
@@ -936,27 +932,45 @@ os._exit(0)
         let expected_pipe = if reference.code() == Some(23) {
             "exit_code:23"
         } else {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(reference.signal(), Some(libc::SIGPIPE));
             "exit_code:141"
         };
         for timeout in [None, Some(5_000)] {
             for (command, expected) in [
-                (pipe, expected_pipe),
-                ("kill -TERM $$", "exit_code:143"),
-                ("exit 141", "exit_code:141"),
+                (pipe, Some(expected_pipe)),
+                ("kill -TERM $$", Some("exit_code:143")),
+                ("exit 141", Some("exit_code:141")),
+                ("exit 255", Some("exit_code:255")),
+                ("exit 0", None),
             ] {
-                let output = execute_bash(unsandboxed(command, timeout, false)).expect("shell");
+                let plain = execute_bash(unsandboxed(command, timeout, false)).expect("shell");
+                let sandboxed = execute_bash(default_sandbox(command, timeout)).expect("sandbox");
+                assert_ran_through_launcher(&sandboxed);
                 assert_eq!(
-                    output.return_code_interpretation.as_deref(),
-                    Some(expected),
+                    (
+                        plain.return_code_interpretation.as_deref(),
+                        sandboxed.return_code_interpretation.as_deref()
+                    ),
+                    (expected, expected),
                     "{command}, timeout {timeout:?}"
                 );
             }
-            let sandboxed = execute_bash(default_sandbox(pipe, timeout)).expect("sandbox");
-            assert_ran_through_launcher(&sandboxed);
-            assert_eq!(
-                sandboxed.return_code_interpretation.as_deref(),
-                Some(expected_pipe)
-            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_launcher_preserves_quoted_script_and_positional_parameters() {
+        let _guard = crate::test_env_lock();
+        let _config = EmptyConfigHome::new();
+        let script = r#"printf '%s\n' 'two words' '$HOME; *' "$#"
+printf '%s' "last line""#;
+        for timeout in [None, Some(5_000)] {
+            let output = execute_bash(default_sandbox(script, timeout)).expect("sandbox");
+            assert_ran_through_launcher(&output);
+            assert_eq!(output.return_code_interpretation, None);
+            assert_eq!(output.stdout, "two words\n$HOME; *\n0\nlast line");
         }
     }
 

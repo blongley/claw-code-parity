@@ -4703,27 +4703,32 @@ fn format_edit_result(icon: &str, parsed: &serde_json::Value) -> String {
     }
 }
 
+fn with_search_filenames(mut summary: String, parsed: &serde_json::Value) -> String {
+    let filenames = parsed
+        .get("filenames")
+        .and_then(serde_json::Value::as_array)
+        .map_or_else(String::new, |files| {
+            files
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .take(8)
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+    if !filenames.is_empty() {
+        summary.push('\n');
+        summary.push_str(&filenames);
+    }
+    summary
+}
+
 fn format_glob_result(icon: &str, parsed: &serde_json::Value) -> String {
     let num_files = parsed
         .get("numFiles")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    let filenames = parsed
-        .get("filenames")
-        .and_then(|value| value.as_array())
-        .map_or_else(String::new, |files| {
-            files
-                .iter()
-                .filter_map(|value| value.as_str())
-                .take(8)
-                .collect::<Vec<_>>()
-                .join("\n")
-        });
-    if filenames.is_empty() {
-        format!("{icon} \x1b[38;5;245mglob_search\x1b[0m matched {num_files} files")
-    } else {
-        format!("{icon} \x1b[38;5;245mglob_search\x1b[0m matched {num_files} files\n{filenames}")
-    }
+    let summary = format!("{icon} \x1b[38;5;245mglob_search\x1b[0m matched {num_files} files");
+    with_search_filenames(summary, parsed)
 }
 
 fn format_grep_result(icon: &str, parsed: &serde_json::Value) -> String {
@@ -4739,21 +4744,12 @@ fn format_grep_result(icon: &str, parsed: &serde_json::Value) -> String {
         .get("content")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
-    let filenames = parsed
-        .get("filenames")
-        .and_then(|value| value.as_array())
-        .map_or_else(String::new, |files| {
-            files
-                .iter()
-                .filter_map(|value| value.as_str())
-                .take(8)
-                .collect::<Vec<_>>()
-                .join("\n")
-        });
     let summary = format!(
         "{icon} \x1b[38;5;245mgrep_search\x1b[0m {num_matches} matches across {num_files} files"
     );
-    if !content.trim().is_empty() {
+    if content.trim().is_empty() {
+        with_search_filenames(summary, parsed)
+    } else {
         format!(
             "{summary}\n{}",
             truncate_output_for_display(
@@ -4762,10 +4758,6 @@ fn format_grep_result(icon: &str, parsed: &serde_json::Value) -> String {
                 TOOL_OUTPUT_DISPLAY_MAX_CHARS,
             )
         )
-    } else if !filenames.is_empty() {
-        format!("{summary}\n{filenames}")
-    } else {
-        summary
     }
 }
 
@@ -5179,15 +5171,15 @@ mod tests {
         format_permissions_report, format_permissions_switch_report, format_pr_report,
         format_resume_report, format_status_report, format_tool_call_start, format_tool_result,
         format_ultraplan_report, format_unknown_slash_command,
-        format_unknown_slash_command_message, normalize_permission_mode, parse_args,
-        parse_git_status_branch, parse_git_status_metadata_for, parse_git_workspace_summary,
-        permission_policy, print_help_to, push_output_block, render_config_report,
-        render_diff_report, render_memory_report, render_repl_help, render_resume_usage,
-        resolve_model_alias, resolve_session_reference, response_to_events,
-        resume_supported_slash_commands, run_resume_command,
-        slash_command_completion_candidates_with_sessions, status_context, validate_no_args,
-        CliAction, CliOutputFormat, GitWorkspaceSummary, InternalPromptProgressEvent,
-        InternalPromptProgressState, LiveCli, SlashCommand, StatusUsage, DEFAULT_MODEL,
+        format_unknown_slash_command_message, normalize_permission_mode, parse_git_status_branch,
+        parse_git_status_metadata_for, parse_git_workspace_summary, permission_policy,
+        print_help_to, push_output_block, render_config_report, render_diff_report,
+        render_memory_report, render_repl_help, render_resume_usage, resolve_model_alias,
+        resolve_session_reference, response_to_events, resume_supported_slash_commands,
+        run_resume_command, slash_command_completion_candidates_with_sessions, status_context,
+        validate_no_args, CliAction, CliOutputFormat, GitWorkspaceSummary,
+        InternalPromptProgressEvent, InternalPromptProgressState, LiveCli, SlashCommand,
+        StatusUsage, DEFAULT_MODEL,
     };
     use api::{MessageResponse, OutputContentBlock, Usage};
     use plugins::{
@@ -5255,6 +5247,13 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // Parsing reads the permission mode and plugin registry from the
+    // current project. Serialize those reads with the fixture changes.
+    fn parse_args(args: &[String]) -> Result<CliAction, String> {
+        let _guard = env_lock();
+        super::parse_args(args)
     }
 
     fn with_current_dir<T>(cwd: &Path, f: impl FnOnce() -> T) -> T {
@@ -6589,6 +6588,21 @@ UU conflicted.rs",
         for tool in ["Glob", "Grep"] {
             assert!(!format_tool_result(tool, "{}", false).contains('\n'));
         }
+    }
+
+    #[test]
+    fn search_previews_limit_valid_filenames_and_prefer_grep_content() {
+        let mut result = json!({"filenames": ["a", null, "b", "c", "d", "e", "f", "g", "h", "i"]});
+        for tool in ["Glob", "Grep"] {
+            let rendered = format_tool_result(tool, &result.to_string(), false);
+            assert_eq!(
+                rendered.split_once('\n').unwrap().1,
+                "a\nb\nc\nd\ne\nf\ng\nh"
+            );
+        }
+        result["content"] = json!("matched line");
+        let rendered = format_tool_result("Grep", &result.to_string(), false);
+        assert_eq!(rendered.split_once('\n').unwrap().1, "matched line");
     }
 
     #[test]
