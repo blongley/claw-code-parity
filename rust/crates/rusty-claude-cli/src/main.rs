@@ -4711,6 +4711,7 @@ fn with_search_filenames(mut summary: String, parsed: &serde_json::Value) -> Str
             files
                 .iter()
                 .filter_map(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty())
                 .take(8)
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -6603,6 +6604,21 @@ UU conflicted.rs",
         result["content"] = json!("matched line");
         let rendered = format_tool_result("Grep", &result.to_string(), false);
         assert_eq!(rendered.split_once('\n').unwrap().1, "matched line");
+    }
+
+    #[test]
+    fn empty_filename_entries_do_not_use_preview_slots() {
+        let result = json!({
+            "filenames": ["", "one", 2, "two", "three", "", "four", "five", "six", "seven", "eight", "nine"],
+            "content": "  \n "
+        });
+        for tool in ["Glob", "Grep"] {
+            let rendered = format_tool_result(tool, &result.to_string(), false);
+            assert_eq!(
+                rendered.split_once('\n').unwrap().1,
+                "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight"
+            );
+        }
     }
 
     #[test]
