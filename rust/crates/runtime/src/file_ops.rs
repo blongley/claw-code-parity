@@ -389,7 +389,7 @@ fn collect_search_files(base_path: &Path) -> io::Result<Vec<PathBuf>> {
     }
 
     let mut files = Vec::new();
-    // Separate requests must agree on what comes before a page's offset.
+    // Each page is a fresh walk. Directory iteration order varies by filesystem.
     for entry in WalkDir::new(base_path).sort_by_file_name() {
         let entry = entry.map_err(|error| io::Error::other(error.to_string()))?;
         if entry.file_type().is_file() {
@@ -606,6 +606,39 @@ mod tests {
         assert_eq!(counts.filenames, files[..1]);
         assert_eq!(counts.applied_limit, Some(1));
         assert_eq!(counts.num_matches, Some(6));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn grep_content_page_crosses_files_in_stable_path_order() {
+        let dir = temp_path("grep-page-order");
+        std::fs::create_dir(&dir).unwrap();
+        // Creation order must not determine which context lines land on a page.
+        let last = dir.join("z.md");
+        let first = dir.join("a.md");
+        std::fs::write(&last, "start\r\nhit\r\nend\r\n").unwrap();
+        std::fs::write(&first, "hit\nhit\nlast\n").unwrap();
+        let mut input: GrepSearchInput = serde_json::from_value(serde_json::json!({
+            "pattern": "hit", "path": dir, "output_mode": "content",
+            "-n": false, "-C": 1, "offset": 2, "head_limit": 2
+        }))
+        .unwrap();
+        let page = grep_search(&input).unwrap();
+        let a = first.canonicalize().unwrap();
+        let z = last.canonicalize().unwrap();
+        assert_eq!(
+            page.content.unwrap(),
+            format!("{}:last\n{}:start", a.display(), z.display())
+        );
+        assert_eq!(page.num_lines, Some(2));
+        assert_eq!(page.applied_limit, Some(2));
+        input.offset = Some(4);
+        let tail = grep_search(&input).unwrap();
+        assert_eq!(
+            tail.content.unwrap(),
+            format!("{0}:hit\n{0}:end", z.display())
+        );
+        assert_eq!(tail.applied_limit, None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
