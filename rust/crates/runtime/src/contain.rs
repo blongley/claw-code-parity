@@ -16,7 +16,9 @@ use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::process::Command;
+use std::sync::OnceLock;
 #[cfg(test)]
 use std::sync::{Arc, Barrier};
 use std::thread::{self, JoinHandle};
@@ -697,6 +699,7 @@ struct ExecImage {
     stderr_write: i32,
     control: i32,
     original_parent: i32,
+    reset_sigpipe: bool,
     fail_arming: bool,
     close_fds: CloseFds,
 }
@@ -732,10 +735,39 @@ impl ExecImage {
             stderr_write,
             control,
             original_parent: rustix::process::getpid().as_raw_pid(),
+            reset_sigpipe: std_resets_sigpipe(),
             fail_arming: arming_failure_injected(),
             close_fds: configured_close_fds(),
         })
     }
+}
+
+fn sigpipe_ignored() -> bool {
+    // Safety: a null action queries the disposition without changing it.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGPIPE, std::ptr::null(), &raw mut action) == 0
+            && action.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+// std keeps the binary's -Zon-broken-pipe setting private. Only an ignored
+// disposition survives exec, so probe once when we first encounter SIG_IGN.
+fn std_resets_sigpipe() -> bool {
+    static RESET: OnceLock<bool> = OnceLock::new();
+    if !sigpipe_ignored() {
+        return false;
+    }
+    *RESET.get_or_init(|| {
+        // Safety: std sets up signals before pre_exec. Only sigaction and
+        // _exit run in this callback. No executable is ever invoked.
+        let mut probe = Command::new("");
+        unsafe {
+            probe.pre_exec(|| raw_exit(i32::from(!sigpipe_ignored())));
+        }
+        // Default to the stable Rust policy if the probe cannot run.
+        !probe.status().is_ok_and(|status| status.success())
+    })
 }
 
 fn arming_failure_injected() -> bool {
@@ -1278,28 +1310,15 @@ fn become_command(image: &ExecImage) -> ! {
         if !dup_onto(FD_STDOUT, FD_STDOUT) || !dup_onto(FD_STDERR, FD_STDERR) {
             raw_exit(127);
         }
-        // std's runtime ignores SIGPIPE, and an ignored signal stays ignored
-        // across `execve`. `std::process::Command` restores SIG_DFL in its
-        // child, so the untimed path is unaffected. Without the same reset,
-        // `yes | head` prints "Broken pipe" and a shell loop writing to a
-        // closed pipe runs until the deadline. Like std, keep the inherited
-        // signal mask. Init keeps SIG_IGN, so its control-socket write still
-        // fails with EPIPE instead of killing it. `sigaction` is
-        // async-signal-safe.
-        //
-        // Two limits. The default sandbox execs `unshare --pid --fork sh`,
-        // which makes that shell pid 1 of a new pid namespace. The kernel
-        // drops every signal a namespace init has no handler for, SIGPIPE
-        // included. Only SIGKILL and SIGSTOP from outside the namespace get
-        // through. So there only the shell's children die of SIGPIPE, and a
-        // loop in the top-level shell still runs to the deadline. Also, std
-        // skips its reset in a binary built with nightly `-Zon-broken-pipe`.
-        // A library cannot read that flag, so in such a binary timed and
-        // untimed children can differ.
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = libc::SIG_DFL;
-        if libc::sigaction(libc::SIGPIPE, &raw const action, std::ptr::null_mut()) != 0 {
-            raw_exit(127);
+        // Match std's child disposition without changing the signal mask.
+        // Only the command resets SIGPIPE. Init must still get EPIPE on a
+        // closed control socket. sigaction is async-signal-safe.
+        if image.reset_sigpipe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = libc::SIG_DFL;
+            if libc::sigaction(libc::SIGPIPE, &raw const action, std::ptr::null_mut()) != 0 {
+                raw_exit(127);
+            }
         }
         libc::execve(
             image.program.as_ptr(),
@@ -2058,11 +2077,7 @@ mod tests {
             signal_state(&spawned),
             "the command must start the way a std::process::Command child does"
         );
-        assert_eq!(
-            status_mask(&contained, "SigIgn") & pipe_bit,
-            0,
-            "the command ignores SIGPIPE"
-        );
+        assert_ne!(status_mask(&contained, "SigBlk") & usr1_bit, 0);
     }
 
     fn signal_bit(signal: i32) -> u64 {

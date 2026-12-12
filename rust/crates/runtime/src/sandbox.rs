@@ -246,6 +246,10 @@ pub fn build_linux_sandbox_command(
     if status.network_active {
         args.push("--net".to_string());
     }
+    // PID 1 ignores default-action signals such as SIGPIPE. Keep a waiting
+    // shell as init so the user's shell can die when its reader exits. The
+    // explicit exit prevents a last-command exec, and "$@" preserves argv.
+    args.extend(["sh", "-c", r#""$@"; exit $?"#, "sh"].map(String::from));
     args.push("sh".to_string());
     args.push("-lc".to_string());
     args.push(command.to_string());

@@ -297,7 +297,11 @@ fn completed_output(
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let no_output_expected = Some(stdout.trim().is_empty() && stderr.trim().is_empty());
-    let return_code_interpretation = output.status.code().and_then(|code| {
+    let code = output.status.code();
+    // Match the timed namespace init's shell convention for signal deaths.
+    #[cfg(unix)]
+    let code = code.or_else(|| output.status.signal().map(|signal| 128 + signal));
+    let return_code_interpretation = code.and_then(|code| {
         if code == 0 {
             None
         } else {
@@ -911,13 +915,49 @@ os._exit(0)
             timed.stderr, untimed.stderr,
             "the producer must die of SIGPIPE, as it does on the untimed path"
         );
-        // Both shells exit with head's status, so the codes match too. A
-        // shell that is itself killed by a signal still reports differently:
-        // untimed gives no code, timed gives init's 128 + signal.
         assert_eq!(
             timed.return_code_interpretation, untimed.return_code_interpretation,
             "timed and untimed runs reported different return codes"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn signal_exit_codes_match_with_and_without_a_timeout() {
+        let _guard = crate::test_env_lock();
+        let _config = EmptyConfigHome::new();
+        // A binary built with -Zon-broken-pipe=error passes SIG_IGN to
+        // its children. In that case the shell reaches the explicit exit.
+        let pipe = "kill -PIPE $$; exit 23";
+        let reference = std::process::Command::new("sh")
+            .args(["-c", pipe])
+            .status()
+            .expect("std shell");
+        let expected_pipe = if reference.code() == Some(23) {
+            "exit_code:23"
+        } else {
+            "exit_code:141"
+        };
+        for timeout in [None, Some(5_000)] {
+            for (command, expected) in [
+                (pipe, expected_pipe),
+                ("kill -TERM $$", "exit_code:143"),
+                ("exit 141", "exit_code:141"),
+            ] {
+                let output = execute_bash(unsandboxed(command, timeout, false)).expect("shell");
+                assert_eq!(
+                    output.return_code_interpretation.as_deref(),
+                    Some(expected),
+                    "{command}, timeout {timeout:?}"
+                );
+            }
+            let sandboxed = execute_bash(default_sandbox(pipe, timeout)).expect("sandbox");
+            assert_ran_through_launcher(&sandboxed);
+            assert_eq!(
+                sandboxed.return_code_interpretation.as_deref(),
+                Some(expected_pipe)
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -978,13 +1018,8 @@ os._exit(0)
         assert_loop_died_of_sigpipe(&output);
     }
 
-    /// Known gap. `unshare --pid --fork` makes the default sandbox's shell pid
-    /// 1 of a new pid namespace, and the kernel drops every signal a namespace
-    /// init has no handler for. The shell starts with SIGPIPE at its default,
-    /// but SIGPIPE cannot kill it, so the loop runs until the deadline.
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "known gap: the default sandbox's shell is pid 1 of its pid namespace and survives SIGPIPE"]
     fn timed_top_level_loop_stops_when_its_reader_exits_in_the_default_sandbox() {
         let _guard = crate::test_env_lock();
         let _config = EmptyConfigHome::new();
@@ -1017,6 +1052,10 @@ os._exit(0)
             !output.interrupted,
             "the loop ran until the deadline and wrote {} bytes of stderr",
             output.stderr.len()
+        );
+        assert_eq!(
+            output.return_code_interpretation.as_deref(),
+            Some("exit_code:141")
         );
         assert_eq!(
             output.stdout,

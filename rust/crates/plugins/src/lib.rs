@@ -2429,7 +2429,7 @@ mod tests {
         let root: Value = serde_json::from_str(&contents).expect("settings json");
         root.get("enabledPlugins")
             .and_then(Value::as_object)
-            .map(|enabled_plugins| {
+            .map_or_else(BTreeMap::new, |enabled_plugins| {
                 enabled_plugins
                     .iter()
                     .map(|(plugin_id, value)| {
@@ -2440,7 +2440,14 @@ mod tests {
                     })
                     .collect()
             })
-            .unwrap_or_default()
+    }
+
+    #[test]
+    fn settings_without_enabled_plugins_have_no_overrides() {
+        let path = temp_dir("empty-settings").with_extension("json");
+        write_file(&path, "{}");
+        assert!(load_enabled_plugins(&path).is_empty());
+        let _ = fs::remove_file(path);
     }
 
     #[test]

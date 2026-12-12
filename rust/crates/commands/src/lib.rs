@@ -1188,8 +1188,7 @@ fn usage_error(command: &str, argument_hint: &str) -> SlashCommandParseError {
 
 fn command_error(message: &str, command: &str, usage: &str) -> SlashCommandParseError {
     let detail = render_slash_command_help_detail(command)
-        .map(|detail| format!("\n\n{detail}"))
-        .unwrap_or_default();
+        .map_or_else(String::new, |detail| format!("\n\n{detail}"));
     SlashCommandParseError::new(format!("{message}\n  Usage            {usage}{detail}"))
 }
 
@@ -3169,6 +3168,15 @@ mod tests {
         assert!(help.contains("/skills [list|install <path>|help]"));
         assert_eq!(slash_command_specs().len(), 67);
         assert_eq!(resume_supported_slash_commands().len(), 39);
+    }
+
+    #[test]
+    fn command_error_omits_separator_when_help_is_unavailable() {
+        let error = super::command_error("Unknown command", "unknown", "/unknown");
+        assert_eq!(
+            error.to_string(),
+            "Unknown command\n  Usage            /unknown"
+        );
     }
 
     #[test]
