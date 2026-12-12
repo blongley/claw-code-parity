@@ -2742,7 +2742,7 @@ fn final_assistant_text(summary: &runtime::TurnSummary) -> String {
     summary
         .assistant_messages
         .last()
-        .map(|message| {
+        .map_or_else(String::new, |message| {
             message
                 .blocks
                 .iter()
@@ -2753,7 +2753,6 @@ fn final_assistant_text(summary: &runtime::TurnSummary) -> String {
                 .collect::<Vec<_>>()
                 .join("")
         })
-        .unwrap_or_default()
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -2929,7 +2928,7 @@ fn slugify_agent_name(description: &str) -> String {
 }
 
 fn normalize_subagent_type(subagent_type: Option<&str>) -> String {
-    let trimmed = subagent_type.map(str::trim).unwrap_or_default();
+    let trimmed = subagent_type.unwrap_or_default().trim();
     if trimmed.is_empty() {
         return String::from("general-purpose");
     }
