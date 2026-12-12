@@ -281,16 +281,18 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         .transpose()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     let file_type = input.file_type.as_deref();
-    let output_mode = input
-        .output_mode
-        .clone()
-        .unwrap_or_else(|| String::from("files_with_matches"));
+    let output_mode = input.output_mode.as_deref().unwrap_or("files_with_matches");
     let context = input.context.or(input.context_short).unwrap_or(0);
     let before = input.before.unwrap_or(context);
     let after = input.after.unwrap_or(context);
-    let limit = input.head_limit.unwrap_or(250);
-    let mut skip_lines = input.offset.unwrap_or(0);
-    let mut content_limit = None;
+    let show_content = output_mode == "content";
+    let limit = match input.head_limit.unwrap_or(250) {
+        0 => usize::MAX,
+        limit => limit,
+    };
+    let offset = input.offset.unwrap_or(0);
+    let mut skip_lines = offset;
+    let mut applied_limit = None;
     let mut filenames = Vec::new();
     let mut content_lines = Vec::new();
     let mut total_matches = 0usize;
@@ -324,7 +326,7 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
 
         let path = file_path.to_string_lossy();
         filenames.push(path.to_string());
-        if output_mode != "content" || content_limit.is_some() {
+        if !show_content || applied_limit.is_some() {
             continue;
         }
 
@@ -341,8 +343,8 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
                     skip_lines -= 1;
                     continue;
                 }
-                if limit != 0 && content_lines.len() == limit {
-                    content_limit = Some(limit);
+                if content_lines.len() == limit {
+                    applied_limit = Some(limit);
                     break 'matches;
                 }
                 content_lines.push(if input.line_numbers.unwrap_or(true) {
@@ -354,21 +356,21 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         }
     }
 
-    let (filenames, file_limit, applied_offset) = apply_limit(filenames, limit, input.offset);
-    let show_content = output_mode == "content";
+    // Filenames and content use the same page parameters but count different items.
+    let filenames = filenames.into_iter().skip(offset);
+    if !show_content && filenames.len() > limit {
+        applied_limit = Some(limit);
+    }
+    let filenames: Vec<_> = filenames.take(limit).collect();
     Ok(GrepSearchOutput {
         num_files: filenames.len(),
         filenames,
         content: show_content.then(|| content_lines.join("\n")),
         num_lines: show_content.then_some(content_lines.len()),
         num_matches: (output_mode == "count").then_some(total_matches),
-        mode: Some(output_mode),
-        applied_limit: if show_content {
-            content_limit
-        } else {
-            file_limit
-        },
-        applied_offset,
+        mode: Some(output_mode.to_owned()),
+        applied_limit,
+        applied_offset: (offset > 0).then_some(offset),
     })
 }
 
@@ -407,26 +409,6 @@ fn matches_optional_filters(
     }
 
     true
-}
-
-fn apply_limit<T>(
-    items: Vec<T>,
-    limit: usize,
-    offset: Option<usize>,
-) -> (Vec<T>, Option<usize>, Option<usize>) {
-    let offset_value = offset.unwrap_or(0);
-    let mut items = items.into_iter().skip(offset_value).collect::<Vec<_>>();
-    if limit == 0 {
-        return (items, None, (offset_value > 0).then_some(offset_value));
-    }
-
-    let truncated = items.len() > limit;
-    items.truncate(limit);
-    (
-        items,
-        truncated.then_some(limit),
-        (offset_value > 0).then_some(offset_value),
-    )
 }
 
 fn make_patch(original: &str, updated: &str) -> Vec<StructuredPatchHunk> {
@@ -576,6 +558,71 @@ mod tests {
             format!("{file}:4:after\n{file}:6:last\n{file}:7:hit")
         );
         assert_eq!(tail.applied_limit, None);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn grep_pages_filenames_and_context_independently_across_files() {
+        let dir = temp_path("grep-files");
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["a", "b"] {
+            std::fs::write(dir.join(name), "hit hit\r\n\r\nhit é\r\nexcluded").unwrap();
+        }
+        let mut input: GrepSearchInput = serde_json::from_value(serde_json::json!({
+            "pattern": "hit", "path": dir, "-C": 1, "-A": 0, "-n": false
+        }))
+        .unwrap();
+        // Use the traversal order returned by the filesystem.
+        let files = grep_search(&input).unwrap().filenames;
+        assert_eq!(files.len(), 2);
+        let (first, second) = (&files[0], &files[1]);
+
+        input.output_mode = Some("content".into());
+        input.offset = Some(1);
+        input.head_limit = Some(3);
+        let page = grep_search(&input).unwrap();
+        assert_eq!(page.filenames, files[1..]);
+        assert_eq!(page.num_lines, Some(3));
+        assert_eq!(page.applied_limit, Some(3));
+        assert_eq!(
+            page.content.unwrap(),
+            format!("{first}:\n{first}:hit é\n{second}:hit hit")
+        );
+
+        input.output_mode = Some("count".into());
+        input.offset = None;
+        input.head_limit = Some(1);
+        let counts = grep_search(&input).unwrap();
+        assert_eq!(counts.filenames, files[..1]);
+        assert_eq!(counts.applied_limit, Some(1));
+        assert_eq!(counts.num_matches, Some(6));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn grep_distinguishes_default_unlimited_and_exhausted_pages() {
+        let path = temp_path("grep-limit");
+        std::fs::write(&path, "hit\n".repeat(251)).unwrap();
+        let mut input: GrepSearchInput = serde_json::from_value(serde_json::json!({
+            "pattern": "hit", "path": path, "output_mode": "content"
+        }))
+        .unwrap();
+        let page = grep_search(&input).unwrap();
+        assert_eq!(page.num_lines, Some(250));
+        assert_eq!(page.applied_limit, Some(250));
+
+        input.head_limit = Some(0);
+        let all = grep_search(&input).unwrap();
+        assert_eq!(all.num_lines, Some(251));
+        assert_eq!(all.applied_limit, None);
+
+        input.offset = Some(usize::MAX);
+        let empty = grep_search(&input).unwrap();
+        assert_eq!(empty.num_files, 0);
+        assert_eq!(empty.content.as_deref(), Some(""));
+        assert_eq!(empty.num_lines, Some(0));
+        assert_eq!(empty.applied_limit, None);
+        assert_eq!(empty.applied_offset, Some(usize::MAX));
         std::fs::remove_file(path).unwrap();
     }
 

@@ -2634,8 +2634,7 @@ fn list_managed_sessions() -> Result<Vec<ManagedSessionSummary>, Box<dyn std::er
             .modified()
             .ok()
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_millis())
-            .unwrap_or_default();
+            .map_or(0, |duration| duration.as_millis());
         let (id, message_count, parent_session_id, branch_name) =
             match Session::load_from_path(&path) {
                 Ok(session) => {
@@ -4281,7 +4280,7 @@ fn final_assistant_text(summary: &runtime::TurnSummary) -> String {
     summary
         .assistant_messages
         .last()
-        .map(|message| {
+        .map_or_else(String::new, |message| {
             message
                 .blocks
                 .iter()
@@ -4289,10 +4288,8 @@ fn final_assistant_text(summary: &runtime::TurnSummary) -> String {
                     ContentBlock::Text { text } => Some(text.as_str()),
                     _ => None,
                 })
-                .collect::<Vec<_>>()
-                .join("")
+                .collect()
         })
-        .unwrap_or_default()
 }
 
 fn collect_tool_uses(summary: &runtime::TurnSummary) -> Vec<serde_json::Value> {
@@ -4460,8 +4457,7 @@ fn format_tool_call_start(name: &str, input: &str) -> String {
             format!(
                 "\x1b[1;33m📝 Editing {path}\x1b[0m{}",
                 format_patch_preview(old_value, new_value)
-                    .map(|preview| format!("\n{preview}"))
-                    .unwrap_or_default()
+                    .map_or_else(String::new, |preview| format!("\n{preview}"))
             )
         }
         "glob_search" | "Glob" => format_search_start("🔎 Glob", &parsed),
@@ -4706,23 +4702,24 @@ fn format_edit_result(icon: &str, parsed: &serde_json::Value) -> String {
     }
 }
 
+fn format_filenames(parsed: &serde_json::Value) -> String {
+    parsed
+        .get("filenames")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .take(8)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn format_glob_result(icon: &str, parsed: &serde_json::Value) -> String {
     let num_files = parsed
         .get("numFiles")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    let filenames = parsed
-        .get("filenames")
-        .and_then(|value| value.as_array())
-        .map(|files| {
-            files
-                .iter()
-                .filter_map(|value| value.as_str())
-                .take(8)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
+    let filenames = format_filenames(parsed);
     if filenames.is_empty() {
         format!("{icon} \x1b[38;5;245mglob_search\x1b[0m matched {num_files} files")
     } else {
@@ -4743,18 +4740,7 @@ fn format_grep_result(icon: &str, parsed: &serde_json::Value) -> String {
         .get("content")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
-    let filenames = parsed
-        .get("filenames")
-        .and_then(|value| value.as_array())
-        .map(|files| {
-            files
-                .iter()
-                .filter_map(|value| value.as_str())
-                .take(8)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
+    let filenames = format_filenames(parsed);
     let summary = format!(
         "{icon} \x1b[38;5;245mgrep_search\x1b[0m {num_matches} matches across {num_files} files"
     );
@@ -6432,7 +6418,7 @@ UU conflicted.rs",
 
     #[test]
     fn managed_sessions_default_to_jsonl_and_resolve_legacy_json() {
-        let _guard = cwd_lock().lock().expect("cwd lock");
+        let _guard = env_lock();
         let workspace = temp_workspace("session-resolution");
         std::fs::create_dir_all(&workspace).expect("workspace should create");
         let previous = std::env::current_dir().expect("cwd");
@@ -6470,7 +6456,7 @@ UU conflicted.rs",
 
     #[test]
     fn latest_session_alias_resolves_most_recent_managed_session() {
-        let _guard = cwd_lock().lock().expect("cwd lock");
+        let _guard = env_lock();
         let workspace = temp_workspace("latest-session-alias");
         std::fs::create_dir_all(&workspace).expect("workspace should create");
         let previous = std::env::current_dir().expect("cwd");
@@ -6515,11 +6501,6 @@ UU conflicted.rs",
         assert!(usage.contains("/resume <session-path|session-id|latest>"));
         assert!(usage.contains(".claw/sessions/<session-id>.jsonl"));
         assert!(usage.contains("/session list"));
-    }
-
-    fn cwd_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
     }
 
     fn temp_workspace(label: &str) -> PathBuf {
@@ -6584,6 +6565,18 @@ UU conflicted.rs",
         );
         assert!(done.contains("📄 Read src/main.rs"));
         assert!(done.contains("hello"));
+    }
+
+    #[test]
+    fn search_previews_show_eight_filenames_unless_grep_has_content() {
+        let mut output = json!({"filenames": ["a", "b", "c", "d", "e", "f", "g", "h", "i"]});
+        for tool in ["glob_search", "grep_search"] {
+            let rendered = format_tool_result(tool, &output.to_string(), false);
+            assert!(rendered.ends_with("\na\nb\nc\nd\ne\nf\ng\nh"));
+        }
+        output["content"] = json!("i:1:hit");
+        let rendered = format_tool_result("grep_search", &output.to_string(), false);
+        assert_eq!(rendered.lines().skip(1).collect::<Vec<_>>(), ["i:1:hit"]);
     }
 
     #[test]
@@ -6925,6 +6918,7 @@ UU conflicted.rs",
 
     #[test]
     fn build_runtime_runs_plugin_lifecycle_init_and_shutdown() {
+        let _guard = env_lock();
         let config_home = temp_dir();
         // Inject a dummy API key so runtime construction succeeds without real credentials.
         // This test only exercises plugin lifecycle (init/shutdown), never calls the API.
