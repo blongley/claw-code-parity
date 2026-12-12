@@ -319,7 +319,10 @@ pub fn mvp_tool_specs() -> Vec<ToolSpec> {
                     "-n": { "type": "boolean" },
                     "-i": { "type": "boolean" },
                     "type": { "type": "string" },
-                    "head_limit": { "type": "integer", "minimum": 1 },
+                    "head_limit": {
+                        "type": "integer", "minimum": 0, "default": 250,
+                        "description": "Maximum results to return. Use 0 for all results."
+                    },
                     "offset": { "type": "integer", "minimum": 0 },
                     "multiline": { "type": "boolean" }
                 },
@@ -5064,6 +5067,27 @@ mod tests {
 
         std::env::set_current_dir(&original_dir).expect("restore cwd");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn grep_accepts_zero_head_limit_for_unlimited_results() {
+        let grep = mvp_tool_specs()
+            .into_iter()
+            .find(|spec| spec.name == "grep_search")
+            .unwrap();
+        assert_eq!(grep.input_schema["properties"]["head_limit"]["minimum"], 0);
+
+        let path = temp_path("grep-unlimited");
+        fs::write(&path, "hit\n".repeat(251)).unwrap();
+        let output = execute_tool(
+            "grep_search",
+            &json!({ "pattern": "hit", "path": path, "output_mode": "content", "head_limit": 0 }),
+        )
+        .unwrap();
+        fs::remove_file(path).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(output["numLines"], 251);
+        assert!(output["appliedLimit"].is_null());
     }
 
     #[test]
