@@ -4711,6 +4711,7 @@ fn with_search_filenames(mut summary: String, parsed: &serde_json::Value) -> Str
             files
                 .iter()
                 .filter_map(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty())
                 .take(8)
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -6645,6 +6646,21 @@ UU conflicted.rs",
     }
 
     #[test]
+    fn empty_filename_entries_do_not_use_preview_slots() {
+        let result = json!({
+            "filenames": ["", "one", 2, "two", "three", "", "four", "five", "six", "seven", "eight", "nine"],
+            "content": "  \n "
+        });
+        for tool in ["Glob", "Grep"] {
+            let rendered = format_tool_result(tool, &result.to_string(), false);
+            assert_eq!(
+                rendered.split_once('\n').unwrap().1,
+                "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight"
+            );
+        }
+    }
+
+    #[test]
     fn tool_rendering_helpers_compact_output() {
         let start = format_tool_call_start("read_file", r#"{"path":"src/main.rs"}"#);
         assert!(start.contains("read_file"));
@@ -6968,9 +6984,13 @@ UU conflicted.rs",
 
     #[test]
     fn build_runtime_plugin_state_merges_plugin_hooks_into_runtime_features() {
-        let config_home = temp_dir();
-        let workspace = temp_dir();
-        let source_root = temp_dir();
+        let _guard = env_lock();
+        // ConfigLoader also reads the parent of the config directory.
+        let root = temp_workspace("plugin-hooks");
+        fs::create_dir(&root).expect("private plugin fixture");
+        let config_home = root.join("config");
+        let workspace = root.join("workspace");
+        let source_root = root.join("source");
         fs::create_dir_all(&config_home).expect("config home");
         fs::create_dir_all(&workspace).expect("workspace");
         fs::create_dir_all(&source_root).expect("source root");
@@ -6991,20 +7011,21 @@ UU conflicted.rs",
             "expected installed plugin hook path, got {pre_hooks:?}"
         );
 
-        let _ = fs::remove_dir_all(config_home);
-        let _ = fs::remove_dir_all(workspace);
-        let _ = fs::remove_dir_all(source_root);
+        fs::remove_dir_all(root).expect("clean up plugin fixture");
     }
 
     #[test]
     fn build_runtime_runs_plugin_lifecycle_init_and_shutdown() {
         let _guard = env_lock();
-        let config_home = temp_dir();
+        // ConfigLoader also reads the parent of the config directory.
+        let root = temp_workspace("plugin-lifecycle");
+        fs::create_dir(&root).expect("private plugin fixture");
+        let config_home = root.join("config");
         // Inject a dummy API key so runtime construction succeeds without real credentials.
         // This test only exercises plugin lifecycle (init/shutdown), never calls the API.
         std::env::set_var("ANTHROPIC_API_KEY", "test-dummy-key-for-plugin-lifecycle");
-        let workspace = temp_dir();
-        let source_root = temp_dir();
+        let workspace = root.join("workspace");
+        let source_root = root.join("source");
         fs::create_dir_all(&config_home).expect("config home");
         fs::create_dir_all(&workspace).expect("workspace");
         fs::create_dir_all(&source_root).expect("source root");
@@ -7048,9 +7069,7 @@ UU conflicted.rs",
             "init\nshutdown\n"
         );
 
-        let _ = fs::remove_dir_all(config_home);
-        let _ = fs::remove_dir_all(workspace);
-        let _ = fs::remove_dir_all(source_root);
+        fs::remove_dir_all(root).expect("clean up plugin fixture");
         std::env::remove_var("ANTHROPIC_API_KEY");
     }
 }
