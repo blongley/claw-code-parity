@@ -264,13 +264,12 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
     let base_path = input
         .path
         .as_deref()
-        .map(normalize_path)
-        .transpose()?
-        .unwrap_or(std::env::current_dir()?);
+        .map_or_else(std::env::current_dir, normalize_path)?;
 
+    let multiline = input.multiline.unwrap_or(false);
     let regex = RegexBuilder::new(&input.pattern)
         .case_insensitive(input.case_insensitive.unwrap_or(false))
-        .dot_matches_new_line(input.multiline.unwrap_or(false))
+        .dot_matches_new_line(multiline)
         .build()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
 
@@ -307,7 +306,7 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         };
 
         if output_mode == "count" {
-            let count = regex.find_iter(&file_contents).count();
+            let count = count_matches(&regex, &file_contents, multiline);
             if count > 0 {
                 filenames.push(file_path.to_string_lossy().into_owned());
                 total_matches += count;
@@ -372,6 +371,16 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         applied_limit,
         applied_offset: (offset > 0).then_some(offset),
     })
+}
+
+fn count_matches(regex: &regex::Regex, contents: &str, multiline: bool) -> usize {
+    if multiline {
+        return regex.find_iter(contents).count();
+    }
+    contents
+        .lines()
+        .map(|line| regex.find_iter(line).count())
+        .sum()
 }
 
 fn collect_search_files(base_path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -658,6 +667,25 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn grep_count_respects_line_boundaries_unless_multiline_is_enabled() {
+        let path = temp_path("grep-count");
+        std::fs::write(&path, "start\r\nhit\r\nhit\nend").unwrap();
+        let mut input: GrepSearchInput = serde_json::from_value(serde_json::json!({
+            "pattern": "^hit$", "path": path, "output_mode": "count"
+        }))
+        .unwrap();
+        let counts = grep_search(&input).unwrap();
+        assert_eq!(counts.num_matches, Some(2));
+        assert_eq!(counts.num_files, 1);
+
+        input.pattern = "hit\\nend".into();
+        assert_eq!(grep_search(&input).unwrap().num_matches, Some(0));
+        input.multiline = Some(true);
+        assert_eq!(grep_search(&input).unwrap().num_matches, Some(1));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
