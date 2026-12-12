@@ -460,6 +460,41 @@ mod tests {
     use super::{execute_bash, BashCommandInput};
     use crate::sandbox::FilesystemIsolationMode;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn completed_output_keeps_signal_status_distinct_from_timeout() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{ExitStatus, Output};
+
+        // Exercise the recorded wait status directly. The same values can
+        // arrive from a shell exiting normally or from a signal death.
+        for (raw, expected) in [
+            (0, None),
+            (124 << 8, Some("exit_code:124")),
+            (141 << 8, Some("exit_code:141")),
+            (libc::SIGPIPE, Some("exit_code:141")),
+            (libc::SIGTERM, Some("exit_code:143")),
+            (libc::SIGABRT | 0x80, Some("exit_code:134")),
+        ] {
+            let output = Output {
+                status: ExitStatus::from_raw(raw),
+                stdout: b"partial output".to_vec(),
+                stderr: b"partial warning".to_vec(),
+            };
+            let result =
+                super::completed_output(&output, None, crate::sandbox::SandboxStatus::default());
+            assert_eq!(
+                result.return_code_interpretation.as_deref(),
+                expected,
+                "{raw}"
+            );
+            assert!(!result.interrupted);
+            assert_eq!(result.no_output_expected, Some(false));
+            assert_eq!(result.stdout, "partial output");
+            assert_eq!(result.stderr, "partial warning");
+        }
+    }
+
     #[test]
     fn executes_simple_command() {
         let output = execute_bash(BashCommandInput {

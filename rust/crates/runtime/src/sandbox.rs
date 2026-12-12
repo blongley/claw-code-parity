@@ -464,6 +464,32 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launcher_preserves_shell_text_as_one_argument_to_the_waiting_shell() {
+        let text = "printf '%s\\n' 'two words'\nexit 23";
+        // Inspect both argument lists even on builders where user namespaces
+        // are unavailable. The integration tests exercise the real launcher.
+        for network_active in [false, true] {
+            let status = super::SandboxStatus {
+                enabled: true,
+                namespace_active: true,
+                network_active,
+                ..super::SandboxStatus::default()
+            };
+            let command = build_linux_sandbox_command(text, Path::new("/workspace"), &status)
+                .expect("active namespace produces a launcher");
+            assert_eq!(
+                command.args.iter().any(|arg| arg == "--net"),
+                network_active
+            );
+            assert_eq!(
+                &command.args[command.args.len() - 7..],
+                ["sh", "-c", r#""$@"; exit $?"#, "sh", "sh", "-lc", text],
+            );
+        }
+    }
+
     #[test]
     fn describes_why_namespace_isolation_is_unavailable() {
         assert_eq!(
