@@ -6483,7 +6483,16 @@ UU conflicted.rs",
             .with_persistence_path(older.path.clone())
             .save_to_path(&older.path)
             .expect("older session should save");
-        std::thread::sleep(Duration::from_millis(20));
+        fs::File::options()
+            .write(true)
+            .open(&older.path)
+            .expect("older session")
+            .set_modified(UNIX_EPOCH - Duration::from_secs(1))
+            .expect("set pre-epoch modification time");
+        assert_eq!(
+            super::list_managed_sessions().unwrap()[0].modified_epoch_millis,
+            0
+        );
         let newer = create_managed_session_handle("session-newer").expect("newer handle");
         Session::new()
             .with_persistence_path(newer.path.clone())
@@ -6566,6 +6575,27 @@ UU conflicted.rs",
         assert!(help.contains("Up/Down"));
         assert!(help.contains("Tab"));
         assert!(help.contains("Shift+Enter/Ctrl+J"));
+    }
+
+    #[test]
+    fn no_assistant_messages_produce_empty_text() {
+        let summary = runtime::TurnSummary {
+            assistant_messages: vec![],
+            tool_results: vec![],
+            prompt_cache_events: vec![],
+            iterations: 0,
+            usage: runtime::TokenUsage::default(),
+            auto_compaction: None,
+        };
+        assert_eq!(super::final_assistant_text(&summary), "");
+    }
+
+    #[test]
+    fn missing_previews_add_no_blank_lines() {
+        assert_eq!(format_tool_call_start("Edit", "{}").lines().count(), 3);
+        for tool in ["Glob", "Grep"] {
+            assert!(!format_tool_result(tool, "{}", false).contains('\n'));
+        }
     }
 
     #[test]

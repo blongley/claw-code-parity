@@ -2443,6 +2443,14 @@ mod tests {
     }
 
     #[test]
+    fn settings_without_enabled_plugins_have_no_overrides() {
+        let path = temp_dir("empty-settings").with_extension("json");
+        write_file(&path, "{}");
+        assert!(load_enabled_plugins(&path).is_empty());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn load_plugin_from_directory_validates_required_fields() {
         let root = temp_dir("manifest-required");
         write_file(

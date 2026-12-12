@@ -3171,6 +3171,15 @@ mod tests {
     }
 
     #[test]
+    fn command_error_omits_separator_when_help_is_unavailable() {
+        let error = super::command_error("Unknown command", "unknown", "/unknown");
+        assert_eq!(
+            error.to_string(),
+            "Unknown command\n  Usage            /unknown"
+        );
+    }
+
+    #[test]
     fn renders_per_command_help_detail() {
         // given
         let command = "plugins";

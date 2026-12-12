@@ -4410,7 +4410,9 @@ mod tests {
 
     #[test]
     fn skill_loads_local_skill_prompt() {
-        let _guard = env_lock().lock().expect("env lock should acquire");
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = temp_path("skills-home");
         let skill_dir = home.join(".agents").join("skills").join("help");
         fs::create_dir_all(&skill_dir).expect("skill dir should exist");
@@ -4668,6 +4670,13 @@ mod tests {
     }
 
     #[test]
+    fn missing_or_blank_subagent_type_defaults_to_general_purpose() {
+        for kind in [None, Some("  ")] {
+            assert_eq!(super::normalize_subagent_type(kind), "general-purpose");
+        }
+    }
+
+    #[test]
     fn agent_tool_subset_mapping_is_expected() {
         let general = allowed_tools_for_subagent("general-purpose");
         assert!(general.contains("bash"));
@@ -4742,7 +4751,7 @@ mod tests {
             vec![String::from("system prompt")],
         );
 
-        let summary = runtime
+        let mut summary = runtime
             .run_turn("Inspect the delegated file", None)
             .expect("subagent loop should succeed");
 
@@ -4750,6 +4759,8 @@ mod tests {
             final_assistant_text(&summary),
             "Scope: completed mock review"
         );
+        summary.assistant_messages.clear();
+        assert_eq!(final_assistant_text(&summary), "");
         assert!(runtime
             .session()
             .messages

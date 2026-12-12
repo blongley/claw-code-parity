@@ -246,6 +246,10 @@ pub fn build_linux_sandbox_command(
     if status.network_active {
         args.push("--net".to_string());
     }
+    // PID 1 ignores default-action signals such as SIGPIPE. Keep a waiting
+    // shell as init so the user's shell can die when its reader exits. The
+    // explicit exit prevents a last-command exec, and "$@" preserves argv.
+    args.extend(["sh", "-c", r#""$@"; exit $?"#, "sh"].map(String::from));
     args.push("sh".to_string());
     args.push("-lc".to_string());
     args.push(command.to_string());
@@ -474,6 +478,32 @@ mod tests {
             assert_eq!(
                 launcher.args.iter().any(|arg| arg == "--net"),
                 status.network_active
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launcher_preserves_shell_text_as_one_argument_to_the_waiting_shell() {
+        let text = "printf '%s\\n' 'two words'\nexit 23";
+        // Inspect both argument lists even on builders where user namespaces
+        // are unavailable. The integration tests exercise the real launcher.
+        for network_active in [false, true] {
+            let status = super::SandboxStatus {
+                enabled: true,
+                namespace_active: true,
+                network_active,
+                ..super::SandboxStatus::default()
+            };
+            let command = build_linux_sandbox_command(text, Path::new("/workspace"), &status)
+                .expect("active namespace produces a launcher");
+            assert_eq!(
+                command.args.iter().any(|arg| arg == "--net"),
+                network_active
+            );
+            assert_eq!(
+                &command.args[command.args.len() - 7..],
+                ["sh", "-c", r#""$@"; exit $?"#, "sh", "sh", "-lc", text],
             );
         }
     }

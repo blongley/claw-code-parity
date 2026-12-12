@@ -830,11 +830,13 @@ fn normalize_optional_string(value: Option<String>) -> Option<String> {
 }
 
 fn current_time_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| {
-            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-        })
+    unix_millis(SystemTime::now())
+}
+
+fn unix_millis(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |duration| {
+        u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+    })
 }
 
 fn generate_session_id() -> String {
@@ -933,7 +935,16 @@ mod tests {
     use crate::usage::TokenUsage;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn session_timestamps_clamp_pre_epoch_times_to_zero() {
+        assert_eq!(super::unix_millis(UNIX_EPOCH - Duration::from_millis(1)), 0);
+        assert_eq!(
+            super::unix_millis(UNIX_EPOCH + Duration::from_millis(1234)),
+            1234
+        );
+    }
 
     #[test]
     fn persists_and_restores_session_jsonl() {
