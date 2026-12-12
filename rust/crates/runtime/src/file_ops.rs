@@ -389,7 +389,8 @@ fn collect_search_files(base_path: &Path) -> io::Result<Vec<PathBuf>> {
     }
 
     let mut files = Vec::new();
-    for entry in WalkDir::new(base_path) {
+    // Separate requests must agree on what comes before a page's offset.
+    for entry in WalkDir::new(base_path).sort_by_file_name() {
         let entry = entry.map_err(|error| io::Error::other(error.to_string()))?;
         if entry.file_type().is_file() {
             files.push(entry.path().to_path_buf());
@@ -581,7 +582,7 @@ mod tests {
             "pattern": "hit", "path": dir, "-C": 1, "-A": 0, "-n": false
         }))
         .unwrap();
-        // Use the traversal order returned by the filesystem.
+        // File and content pages should traverse the same matches.
         let files = grep_search(&input).unwrap().filenames;
         assert_eq!(files.len(), 2);
         let (first, second) = (&files[0], &files[1]);
@@ -605,6 +606,33 @@ mod tests {
         assert_eq!(counts.filenames, files[..1]);
         assert_eq!(counts.applied_limit, Some(1));
         assert_eq!(counts.num_matches, Some(6));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn grep_pages_follow_a_stable_order_across_directories_and_filters() {
+        let dir = temp_path("grep-order");
+        std::fs::create_dir_all(dir.join("mid")).unwrap();
+        for name in ["z.rs", "mid/b.rs", "mid/a.rs", "a.rs", "first.txt"] {
+            std::fs::write(dir.join(name), "hit").unwrap();
+        }
+        let mut input: GrepSearchInput = serde_json::from_value(serde_json::json!({
+            "pattern": "hit", "path": dir, "type": "rs", "head_limit": 2,
+            "output_mode": "content"
+        }))
+        .unwrap();
+        let root = dir.canonicalize().unwrap();
+        for (offset, names) in [(0, ["a.rs", "mid/a.rs"]), (2, ["mid/b.rs", "z.rs"])] {
+            input.offset = Some(offset);
+            let page = grep_search(&input).unwrap();
+            let paths = names.map(|name| root.join(name).display().to_string());
+            assert_eq!(page.filenames, paths);
+            assert_eq!(page.applied_limit, (offset == 0).then_some(2));
+            assert_eq!(
+                page.content.unwrap(),
+                paths.map(|path| format!("{path}:1:hit")).join("\n")
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
