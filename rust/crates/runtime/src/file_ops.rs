@@ -286,6 +286,8 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         .clone()
         .unwrap_or_else(|| String::from("files_with_matches"));
     let context = input.context.or(input.context_short).unwrap_or(0);
+    let before = input.before.unwrap_or(context);
+    let after = input.after.unwrap_or(context);
 
     let mut filenames = Vec::new();
     let mut content_lines = Vec::new();
@@ -313,7 +315,6 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         let mut matched_lines = Vec::new();
         for (index, line) in lines.iter().enumerate() {
             if regex.is_match(line) {
-                total_matches += 1;
                 matched_lines.push(index);
             }
         }
@@ -324,9 +325,12 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
 
         filenames.push(file_path.to_string_lossy().into_owned());
         if output_mode == "content" {
+            // Merge overlapping context windows before applying the page offset and limit.
+            let mut next_line = 0;
             for index in matched_lines {
-                let start = index.saturating_sub(input.before.unwrap_or(context));
-                let end = (index + input.after.unwrap_or(context) + 1).min(lines.len());
+                let start = index.saturating_sub(before).max(next_line);
+                let end = (index + 1).saturating_add(after).min(lines.len());
+                next_line = end;
                 for (current, line) in lines.iter().enumerate().take(end).skip(start) {
                     let prefix = if input.line_numbers.unwrap_or(true) {
                         format!("{}:{}:", file_path.to_string_lossy(), current + 1)
@@ -546,6 +550,42 @@ mod tests {
         })
         .expect("grep should succeed");
         assert!(grep_output.content.unwrap_or_default().contains("hello"));
+    }
+
+    #[test]
+    fn grep_context_merges_overlapping_lines_before_pagination() {
+        let path = temp_path("grep-context");
+        std::fs::write(&path, "before\nhit\nhit\nafter\ngap\nlast\nhit\n").unwrap();
+        let input = serde_json::from_value(serde_json::json!({
+            "path": path, "pattern": "hit", "output_mode": "content",
+            "-C": 1, "offset": 2, "head_limit": 4
+        }))
+        .unwrap();
+        let output = grep_search(&input).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let content = output.content.unwrap();
+        assert_eq!(
+            content
+                .lines()
+                .map(|line| line.rsplit_once(':').unwrap().1)
+                .collect::<Vec<_>>(),
+            ["hit", "after", "last", "hit"]
+        );
+        assert_eq!(output.applied_limit, None);
+    }
+
+    #[test]
+    fn grep_context_clamps_large_after_to_end_of_file() {
+        let path = temp_path("grep-after");
+        std::fs::write(&path, "before\nhit\nafter\n").unwrap();
+        let input = serde_json::from_value(serde_json::json!({
+            "path": path, "pattern": "hit", "output_mode": "content", "-A": usize::MAX
+        }))
+        .unwrap();
+        let output = grep_search(&input).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(output.num_lines, Some(2));
+        assert!(output.content.unwrap().ends_with(":3:after"));
     }
 
     #[test]
