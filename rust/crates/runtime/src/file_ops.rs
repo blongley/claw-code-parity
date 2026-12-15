@@ -268,9 +268,10 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         .transpose()?
         .unwrap_or(std::env::current_dir()?);
 
+    let multiline = input.multiline.unwrap_or(false);
     let regex = RegexBuilder::new(&input.pattern)
         .case_insensitive(input.case_insensitive.unwrap_or(false))
-        .dot_matches_new_line(input.multiline.unwrap_or(false))
+        .dot_matches_new_line(multiline)
         .build()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
 
@@ -305,7 +306,7 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         };
 
         if output_mode == "count" {
-            let count = regex.find_iter(&file_contents).count();
+            let count = count_matches(&regex, &file_contents, multiline);
             if count > 0 {
                 filenames.push(file_path.to_string_lossy().into_owned());
                 total_matches += count;
@@ -370,6 +371,17 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         },
         applied_offset,
     })
+}
+
+fn count_matches(regex: &regex::Regex, contents: &str, multiline: bool) -> usize {
+    if multiline {
+        regex.find_iter(contents).count()
+    } else {
+        contents
+            .lines()
+            .map(|line| regex.find_iter(line).count())
+            .sum()
+    }
 }
 
 fn collect_search_files(base_path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -549,6 +561,52 @@ mod tests {
         })
         .expect("grep should succeed");
         assert!(grep_output.content.unwrap_or_default().contains("hello"));
+    }
+
+    #[test]
+    fn grep_counts_matches_per_line_unless_multiline_is_enabled() {
+        let path = temp_path("grep-count");
+        std::fs::write(&path, "before\r\nhit\r\nhit hit\r\nhit\r\n").unwrap();
+        let mut input: GrepSearchInput = serde_json::from_value(serde_json::json!({
+            "pattern": "^hit$", "path": path, "output_mode": "count"
+        }))
+        .unwrap();
+        assert_eq!(grep_search(&input).unwrap().num_matches, Some(2));
+
+        input.pattern = "hit".into();
+        assert_eq!(grep_search(&input).unwrap().num_matches, Some(4));
+
+        input.pattern = r"before\r\nhit".into();
+        assert_eq!(grep_search(&input).unwrap().num_matches, Some(0));
+        input.multiline = Some(true);
+        assert_eq!(grep_search(&input).unwrap().num_matches, Some(1));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn grep_blank_line_counts_match_unlimited_content_after_offset() {
+        let path = temp_path("grep-blank-lines");
+        std::fs::write(&path, "\r\none\r\n\r\n\nlast\n").unwrap();
+        let mut input: GrepSearchInput = serde_json::from_value(serde_json::json!({
+            "pattern": "^$", "path": path, "output_mode": "count"
+        }))
+        .unwrap();
+        let count = grep_search(&input).unwrap();
+        // The newline terminating "last" must not add another empty line.
+        assert_eq!(count.num_matches, Some(3));
+        input.output_mode = Some("content".into());
+        input.offset = Some(1);
+        input.head_limit = Some(0);
+        let page = grep_search(&input).unwrap();
+        let file = path.canonicalize().unwrap();
+        assert_eq!(
+            page.content.unwrap(),
+            format!("{0}:3:\n{0}:4:", file.display())
+        );
+        assert_eq!(page.num_lines, Some(2));
+        assert_eq!(page.applied_offset, Some(1));
+        assert_eq!(page.applied_limit, None);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
